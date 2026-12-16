@@ -1,7 +1,9 @@
 # Carelink Integration - Home Assistant
 
-Custom component for Home Assistant to interact the [Carelink platform by Medtronic](https://carelink.minimed.eu) with integrated Nightscout uploader. The api is mostly the works of [@ondrej1024](https://github.com/ondrej1024) who made
+Custom component for Home Assistant to interact with the [Carelink platform by Medtronic](https://carelink.minimed.eu) with integrated Nightscout uploader. The api is mostly the works of [@ondrej1024](https://github.com/ondrej1024) who made
 the [Python port](https://github.com/ondrej1024/carelink-python-client) from another JAVA api.
+
+This repository is a fork of [yo-han/Home-Assistant-Carelink](https://github.com/yo-han/Home-Assistant-Carelink). [@yo-han](https://github.com/yo-han) is the original author.
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/yohangithub)
@@ -46,7 +48,7 @@ You might need to install the following Python packages to satisfy the script's 
 - OpenSSL (pip install pyOpenSSL)
 - seleniumwire (pip install selenium-wire)
 - curlify (pip install curlify)
-- blinker vertion 1.7.0 (pip install blinker==1.7.0) (Issue documented here: seleniumbase/SeleniumBase#2782)
+- blinker version 1.7.0 (pip install blinker==1.7.0) (Issue documented here: seleniumbase/SeleniumBase#2782)
 ```
 
 For Windows environment the following packages need to be installed too:
@@ -56,24 +58,24 @@ setuptools (pip install setuptools)
 packaging (pip install packaging)
 ```
 
-The script opens a Firefox web browser (so make sure Firefox is installed on your machine) with the Carelink login page. You have to provide your Carelink patients or follower credentials (recommended) and solve the reCapcha.
+The script opens a Firefox web browser (so make sure Firefox is installed on your machine) with the Carelink login page. You have to provide your Carelink patients or follower credentials (recommended) and solve the reCAPTCHA.
 On successful completion of the login, the data file will be created with the following structure:
 
 ![grafik](https://github.com/sedy89/Home-Assistant-Carelink/assets/65983953/35a60542-03fc-4deb-a14c-c96b0155bdd4)
 
 #### Provide the data
-Either the content of the `logindata.json` file can be taken over into the setup of the HA Carelink integration, or the entire file can be uploaded into the custom_componend/carelink folder (recommended).
+Either the content of the `logindata.json` file can be taken over into the setup of the HA Carelink integration, or the entire file can be uploaded into the custom_components/carelink folder (recommended).
 
 ![grafik](https://github.com/sedy89/Home-Assistant-Carelink/assets/65983953/0a1d8773-7905-4fec-9bff-b3a0f01817b9)
 
 All parameters during setup are optional and a provided file will have a higher priority and overwrite the manual configuration.
 If the file was copied to `custom_components/carelink` before the integration setup was started in Home Assistant, all parameters during the setup can stay empty.
-With those information, the Home Assistant Carelink Integration will be able to automatically refresh the login data when it expires.
+With this information, the Home Assistant Carelink Integration will be able to automatically refresh the login data when it expires.
 It should be able to do so within one week of the last refresh.
 
 ### Scan Interval
 The scan interval of the integration can be configured during the integration setup.
-User can configure anything between 30 and 300 seconds. Default is 60 seconds.
+Users can configure anything between 30 and 300 seconds. Default is 60 seconds.
 
 ### Phone notification fallback (optional)
 
@@ -96,27 +98,79 @@ Only a MiniMed Mobile status notification (`com.medtronic.diabetes.minimedmobile
 
 While the fallback is active, the connection sensors are reported on, because a fresh numeric phone reading shows that the phone is receiving pump and sensor data. If a high or low limit entity currently holds a number, glucose outside that limit sets **Active Notification** to a simulated high or low alert. The alert clears when glucose is back inside the configured limits.
 
-The sensor named **Data source** reports `carelink` or `phone_fallback`. The same value is also the `data_source` attribute on both glucose sensors, so a dashboard badge or an automation can follow the switch:
+The sensor named **Data source** (`sensor.data_source`) reports `carelink` or `phone_fallback`. The same value is the `data_source` attribute on both glucose sensors. The examples below use generic entity ids. Substitute the ids Home Assistant assigned if they differ. The glucose sensors are usually `sensor.last_glucose_level_mmol` and `sensor.last_glucose_level_mg_dl`. `sensor.phone_last_notification` is the Android Companion sensor selected as the phone last notification entity.
+
+#### Dashboard
+
+A conditional card stays hidden while CareLink is the source and appears only when `phone_fallback` is active:
 
 ```yaml
-trigger:
-  - platform: state
-    entity_id: sensor.data_source
-    to: "phone_fallback"
-action:
-  - service: persistent_notification.create
-    data:
-      title: Glucose source
-      message: Phone notification fallback is active.
+type: conditional
+conditions:
+  - condition: state
+    entity: sensor.data_source
+    state: phone_fallback
+card:
+  type: markdown
+  content: >
+    **Phone fallback is active.**
+
+    Glucose: {{ states('sensor.last_glucose_level') }}
+
+    Source: {{ state_attr('sensor.last_glucose_level', 'data_source') }}
 ```
 
-Use the entity id Home Assistant assigned to the Data source sensor if it differs from the example above. A trigger with `to: "carelink"` reports that CareLink has recovered.
+#### Automation
+
+Notify when the source switches to `phone_fallback`, and again when it recovers to `carelink`:
+
+```yaml
+alias: CareLink data source
+triggers:
+  - trigger: state
+    entity_id: sensor.data_source
+    from: carelink
+    to: phone_fallback
+    id: fallback
+  - trigger: state
+    entity_id: sensor.data_source
+    from: phone_fallback
+    to: carelink
+    id: recovered
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: fallback
+        sequence:
+          - action: notify.mobile_app_phone
+            data:
+              title: Glucose source
+              message: >
+                CareLink is unavailable. Phone notification fallback is active.
+                Glucose is {{ states('sensor.last_glucose_level') }}.
+      - conditions:
+          - condition: trigger
+            id: recovered
+        sequence:
+          - action: notify.mobile_app_phone
+            data:
+              title: Glucose source
+              message: CareLink has recovered.
+mode: single
+```
+
+While the fallback is active and the optional high and low limit entities are configured, `sensor.active_notification` continues to update with a simulated high or low alert when glucose is outside those limits, and clears when glucose is back in range. Existing alarm automations that watch `sensor.active_notification` keep working during phone fallback.
 
 ### Nightscout
 To use the Nightscout uploader, it is mandatory to provide the Nightscout URL and the Nightscout API secret.
 The Nightscout uploader can upload all SG data and add Treatments with the amount of carbs and insulin.
-In order to be able to show the active insulin reported by the pump, the remaining reservoir amount parameter of the nightscout pump plugin has been reused.
-![grafik](https://github.com/sedy89/Home-Assistant-Carelink/assets/65983953/2b0297b9-f33f-40ab-89e1-6cef69bf0445)
+
+Active insulin (IOB) reported by the pump is uploaded natively in `/api/v1/devicestatus` under `pump.iob.bolusiob` (rounded to 2 decimals) with a UTC `created_at` timestamp. Nightscout's `iob` plugin displays the pump's active insulin directly. CareLink pump-local times are converted to UTC before upload.
+
+Remaining insulin in the reservoir is uploaded in `pump.reservoir` (`reservoirRemainingUnits`). Nightscout's `pump` plugin shows the actual remaining reservoir units.
+
+Enable the Nightscout `iob` and `pump` plugins to display both values.
 
 #### Uploaded data
 - DeviceStatus
