@@ -12,10 +12,17 @@ from homeassistant.util.dt import DEFAULT_TIME_ZONE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 from .api import CarelinkClient
 from .nightscout_uploader import NightscoutUploader
+from .phone_fallback import (
+    fallback_settings,
+    is_on_state,
+    parse_limit,
+    resolve_update,
+)
 
 from .const import (
     CLIENT,
@@ -77,6 +84,9 @@ from .const import (
     SENSOR_KEY_MEDICAL_DEVICE_HARDWARE_REVISION,
     SENSOR_KEY_MEDICAL_DEVICE_FIRMWARE_REVISION,
     SENSOR_KEY_MEDICAL_DEVICE_SYSTEM_ID,
+    SENSOR_KEY_DATA_SOURCE,
+    DATA_SOURCE_CARELINK,
+    DATA_SOURCE_PHONE_FALLBACK,
     MS_TIMEZONE_TO_IANA_MAP,
     SENSOR_KEY_TIME_TO_NEXT_CALIB_HOURS,
     CARELINK_CODE_MAP,
@@ -127,8 +137,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     return True
+
+
+async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload when fallback options change."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -150,11 +166,114 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self.uploader = None
         self.client = hass.data[DOMAIN][entry.entry_id][CLIENT]
         self.timezone = hass.config.time_zone
+        self.entry = entry
+        self._recent_glucose: list[tuple] = []
 
         if UPLOADER in hass.data[DOMAIN][entry.entry_id]:
             self.uploader = hass.data[DOMAIN][entry.entry_id][UPLOADER]
 
+    def _entity_state_value(self, entity_id: str):
+        """Return an entity state, or None when it is not configured."""
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return None
+        return state.state
+
+    def _entity_state(self, entity_id: str):
+        """Return a Home Assistant state object for a configured entity."""
+        if not entity_id:
+            return None
+        return self.hass.states.get(entity_id)
+
+    def _remember_glucose(self, data: dict) -> None:
+        """Keep a short history so phone fallback can compute a glucose delta."""
+        timestamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
+        glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
+        if timestamp is None or glucose is None:
+            return
+        try:
+            value = float(glucose)
+        except (TypeError, ValueError):
+            return
+        if self._recent_glucose and self._recent_glucose[-1][0] == timestamp:
+            self._recent_glucose[-1] = (timestamp, value)
+            return
+        self._recent_glucose.append((timestamp, value))
+        if len(self._recent_glucose) > 5:
+            self._recent_glucose = self._recent_glucose[-5:]
+
+    def _log_source_change(self, data: dict) -> None:
+        """Log a source switch without glucose values or account details."""
+        source = data.get(SENSOR_KEY_DATA_SOURCE)
+        previous_data = getattr(self, "data", None)
+        previous = previous_data.get(SENSOR_KEY_DATA_SOURCE) if isinstance(previous_data, dict) else None
+        if source == DATA_SOURCE_PHONE_FALLBACK and previous != DATA_SOURCE_PHONE_FALLBACK:
+            _LOGGER.info(
+                "CareLink glucose is unavailable or stale; using phone notification fallback"
+            )
+        elif source == DATA_SOURCE_CARELINK and previous == DATA_SOURCE_PHONE_FALLBACK:
+            _LOGGER.info(
+                "CareLink glucose is fresh again; phone notification fallback stopped"
+            )
+
     async def _async_update_data(self):
+        """Fetch CareLink, then use the phone fallback only while it is down or stale."""
+        settings = fallback_settings(self.entry.data, self.entry.options)
+        simulate = is_on_state(self._entity_state_value(settings.simulate_entity))
+        carelink_data = None
+        carelink_failed = False
+
+        if simulate:
+            carelink_failed = True
+        else:
+            try:
+                carelink_data = await self._async_fetch_carelink_data()
+            except Exception as err:
+                _LOGGER.debug("CareLink update failed: %s", err)
+                if not settings.enabled:
+                    raise
+                carelink_failed = True
+
+        previous_data = getattr(self, "data", None)
+        if not isinstance(previous_data, dict):
+            previous_data = None
+
+        try:
+            data = resolve_update(
+                carelink_data,
+                carelink_failed=carelink_failed,
+                fallback=settings,
+                phone_state=self._entity_state(settings.phone_notification_entity),
+                active_state=self._entity_state(
+                    settings.phone_active_notifications_entity
+                ),
+                high_limit=parse_limit(
+                    self._entity_state_value(settings.high_limit_entity)
+                ),
+                low_limit=parse_limit(
+                    self._entity_state_value(settings.low_limit_entity)
+                ),
+                previous_data=previous_data,
+                previous_readings=list(self._recent_glucose),
+            )
+        except Exception:
+            _LOGGER.debug("Phone notification fallback could not be applied", exc_info=True)
+            if carelink_failed or carelink_data is None:
+                if carelink_failed and not simulate:
+                    raise
+                raise UpdateFailed("CareLink data is unavailable") from None
+            data = carelink_data
+
+        if data is None:
+            raise UpdateFailed("CareLink data is unavailable")
+
+        self._log_source_change(data)
+        self._remember_glucose(data)
+        return data
+
+    async def _async_fetch_carelink_data(self):
 
         data = {}
         client_timezone = DEFAULT_TIME_ZONE

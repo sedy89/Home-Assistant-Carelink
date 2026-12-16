@@ -16,6 +16,18 @@
           "nightscout_url": "[%key:common::config_flow::data::nightscout_url%]",
           "nightscout_api": "[%key:common::config_flow::data::nightscout_api%]"
         }
+      },
+      "fallback": {
+        "title": "Phone notification fallback",
+        "description": "Optional. When CareLink is unavailable or its glucose reading is older than the stale limit, a MiniMed Mobile status notification from the Android Companion app can supply the latest numeric glucose. Leave the phone notification entity empty to keep the fallback off. Existing setups keep working without these values.",
+        "data": {
+          "phone_notification_entity": "Phone last notification entity",
+          "phone_active_notifications_entity": "Phone active notification count entity",
+          "fallback_stale_minutes": "Treat glucose as stale after (minutes)",
+          "fallback_high_limit_entity": "High glucose limit entity (mg/dL)",
+          "fallback_low_limit_entity": "Low glucose limit entity (mg/dL)",
+          "fallback_simulate_entity": "Simulate CareLink outage entity"
+        }
       }
     },
     "error": {
@@ -25,6 +37,22 @@
     },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Phone notification fallback",
+        "description": "Optional. Leave the phone notification entity empty to disable the fallback. The active notification count entity is used only when another app overwrites the last notification. High and low limit entities must report a number in mg/dL. The simulate entity is an input_boolean; turn it on to exercise the fallback without waiting for an outage.",
+        "data": {
+          "phone_notification_entity": "Phone last notification entity",
+          "phone_active_notifications_entity": "Phone active notification count entity",
+          "fallback_stale_minutes": "Treat glucose as stale after (minutes)",
+          "fallback_high_limit_entity": "High glucose limit entity (mg/dL)",
+          "fallback_low_limit_entity": "Low glucose limit entity (mg/dL)",
+          "fallback_simulate_entity": "Simulate CareLink outage entity"
+        }
+      }
     }
   }
 }

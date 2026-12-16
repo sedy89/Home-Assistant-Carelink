@@ -20,6 +20,20 @@ COORDINATOR = "coordinator"
 UPLOADER = "nightscout_uploader"
 SCAN_INTERVAL = "scan_interval"
 
+# Optional phone-notification fallback. Empty entity ids disable the feature.
+CONF_PHONE_NOTIFICATION_ENTITY = "phone_notification_entity"
+CONF_PHONE_ACTIVE_NOTIFICATIONS_ENTITY = "phone_active_notifications_entity"
+CONF_FALLBACK_STALE_MINUTES = "fallback_stale_minutes"
+CONF_FALLBACK_HIGH_LIMIT_ENTITY = "fallback_high_limit_entity"
+CONF_FALLBACK_LOW_LIMIT_ENTITY = "fallback_low_limit_entity"
+CONF_FALLBACK_SIMULATE_ENTITY = "fallback_simulate_entity"
+DEFAULT_FALLBACK_STALE_MINUTES = 12
+MIN_FALLBACK_STALE_MINUTES = 5
+MAX_FALLBACK_STALE_MINUTES = 60
+
+DATA_SOURCE_CARELINK = "carelink"
+DATA_SOURCE_PHONE_FALLBACK = "phone_fallback"
+
 SENSOR_KEY_LASTSG_MMOL = "last_sg_mmol"
 SENSOR_KEY_LASTSG_MGDL = "last_sg_mgdl"
 SENSOR_KEY_UPDATE_TIMESTAMP = "last_update_timestamp"
@@ -74,6 +88,7 @@ SENSOR_KEY_MEDICAL_DEVICE_MODEL_NUMBER = "medical_device_model_number"
 SENSOR_KEY_MEDICAL_DEVICE_HARDWARE_REVISION = "medical_device_hardware_revision"
 SENSOR_KEY_MEDICAL_DEVICE_FIRMWARE_REVISION = "medical_device_firmware_revision"
 SENSOR_KEY_MEDICAL_DEVICE_SYSTEM_ID = "medical_device_system_id"
+SENSOR_KEY_DATA_SOURCE = "data_source"
 
 BINARY_SENSOR_KEY_PUMP_COMM_STATE = "binary_sensor_pump_comm_state"
 BINARY_SENSOR_KEY_SENSOR_COMM_STATE = "binary_sensor_sensor_comm_state"
@@ -110,6 +125,15 @@ SENSORS = (
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.BLOOD_GLUCOSE_CONCENTRATION,
         icon="mdi:water",
+        entity_category=None,
+    ),
+    SensorEntityDescription(
+        key=SENSOR_KEY_DATA_SOURCE,
+        name="Data source",
+        native_unit_of_measurement=None,
+        state_class=None,
+        device_class=None,
+        icon="mdi:source-branch",
         entity_category=None,
     ),
     SensorEntityDescription(

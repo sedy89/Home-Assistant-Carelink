@@ -1,29 +1,57 @@
 {
-    "config": {
-        "abort": {
-            "already_configured": "L'appareil est déjà configuré"
-        },
-        "error": {
-            "cannot_connect": "Échec de la connexion",
-            "invalid_auth": "Nom d'utilisateur et/ou mot de passe invalide(s)",
-            "unknown": "Problème inattendu"
-        },
-        "step": {
-            "user": {
-                "title": "Configurez votre compte Carelink",
-                "description": "Exécutez le script externe pour obtenir les informations de session. Ceux-ci peuvent être copiés sous forme de fichier dans le répertoire d'intégration Carelink, ou les valeurs des paramètres peuvent être saisies dans ce masque. Si vous vous connectez avec un compte Carelink Care Partner, veuillez fournir l'identifiant du patient. Il doit s'agir du nom d'utilisateur principal du compte Carelink. L'intervalle d'analyse détermine le nombre de secondes avant que les données ne soient à nouveau collectées.",
-                "data": {
-                    "scan_interval": "Intervalle d'analyse en secondes (30-300)",
-                    "cl_token": "Access Token (facultatif)",
-                    "cl_refresh_token": "Refresh Token (facultatif)",
-                    "cl_client_id": "Client ID (facultatif)",
-                    "cl_client_secret": "Client Secret (facultatif)",
-                    "cl_mag_identifier": "Mag Identifier (facultatif)",
-                    "patientId": "ID patient (facultatif)",
-                    "nightscout_url": "Nightscout URL (facultatif)",
-                    "nightscout_api": "Nightscout API Secret (facultatif)"
-                }
-            }
+  "config": {
+    "abort": {
+      "already_configured": "L'appareil est déjà configuré"
+    },
+    "error": {
+      "cannot_connect": "Échec de la connexion",
+      "invalid_auth": "Nom d'utilisateur et/ou mot de passe invalide(s)",
+      "unknown": "Problème inattendu"
+    },
+    "step": {
+      "user": {
+        "title": "Configurez votre compte Carelink",
+        "description": "Exécutez le script externe pour obtenir les informations de session. Ceux-ci peuvent être copiés sous forme de fichier dans le répertoire d'intégration Carelink, ou les valeurs des paramètres peuvent être saisies dans ce masque. Si vous vous connectez avec un compte Carelink Care Partner, veuillez fournir l'identifiant du patient. Il doit s'agir du nom d'utilisateur principal du compte Carelink. L'intervalle d'analyse détermine le nombre de secondes avant que les données ne soient à nouveau collectées.",
+        "data": {
+          "scan_interval": "Intervalle d'analyse en secondes (30-300)",
+          "cl_token": "Access Token (facultatif)",
+          "cl_refresh_token": "Refresh Token (facultatif)",
+          "cl_client_id": "Client ID (facultatif)",
+          "cl_client_secret": "Client Secret (facultatif)",
+          "cl_mag_identifier": "Mag Identifier (facultatif)",
+          "patientId": "ID patient (facultatif)",
+          "nightscout_url": "Nightscout URL (facultatif)",
+          "nightscout_api": "Nightscout API Secret (facultatif)"
         }
+      },
+      "fallback": {
+        "title": "Repli sur la notification du téléphone",
+        "description": "Facultatif. Lorsque CareLink est indisponible ou que la glycémie est plus ancienne que la limite, une notification d'état MiniMed Mobile de l'application Companion Android peut fournir la dernière valeur numérique. Laissez l'entité de notification vide pour désactiver le repli.",
+        "data": {
+          "phone_notification_entity": "Entité de la dernière notification du téléphone",
+          "phone_active_notifications_entity": "Entité du nombre de notifications actives",
+          "fallback_stale_minutes": "Considérer la glycémie comme périmée après (minutes)",
+          "fallback_high_limit_entity": "Entité du seuil haut (mg/dL)",
+          "fallback_low_limit_entity": "Entité du seuil bas (mg/dL)",
+          "fallback_simulate_entity": "Entité de simulation d'une panne CareLink"
+        }
+      }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Repli sur la notification du téléphone",
+        "description": "Facultatif. Laissez l'entité de notification vide pour désactiver le repli. L'entité des notifications actives sert seulement si une autre application remplace la dernière notification. Les entités de seuil doivent fournir un nombre en mg/dL. L'entité de simulation est un input_boolean.",
+        "data": {
+          "phone_notification_entity": "Entité de la dernière notification du téléphone",
+          "phone_active_notifications_entity": "Entité du nombre de notifications actives",
+          "fallback_stale_minutes": "Considérer la glycémie comme périmée après (minutes)",
+          "fallback_high_limit_entity": "Entité du seuil haut (mg/dL)",
+          "fallback_low_limit_entity": "Entité du seuil bas (mg/dL)",
+          "fallback_simulate_entity": "Entité de simulation d'une panne CareLink"
+        }
+      }
+    }
+  }
 }

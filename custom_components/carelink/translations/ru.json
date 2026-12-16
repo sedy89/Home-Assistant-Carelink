@@ -1,29 +1,57 @@
 {
-    "config": {
-        "abort": {
-            "already_configured": "Устройство уже настроено"
-        },
-        "error": {
-            "cannot_connect": "Не удалось подключиться",
-            "invalid_auth": "Неверные учетные данные",
-            "unknown": "Неизвестная ошибка"
-        },
-        "step": {
-            "user": {
-                "title": "Настройка аккаунта Carelink",
-                "description": "Запустите внешний скрипт, чтобы получить данные сессии. Эти данные можно скопировать в файл и положить в директорию интеграции Carelink, либо ввести значения параметров вручную в эту форму. Если вы входите через Carelink Care Partner, укажите Patient ID — это должен быть основной логин Carelink. Интервал сканирования задает количество секунд между опросами данных.",
-                "data": {
-                    "scan_interval": "Интервал сканирования в секундах (30-300)",
-                    "cl_token": "Access Token (опционально)",
-                    "cl_refresh_token": "Refresh Token (опционально)",
-                    "cl_client_id": "Client ID (опционально)",
-                    "cl_client_secret": "Client Secret (опционально)",
-                    "cl_mag_identifier": "Mag Identifier (опционально)",
-                    "patientId": "Patient ID (опционально)",
-                    "nightscout_url": "URL Nightscout (опционально)",
-                    "nightscout_api": "Nightscout API Secret (опционально)"
-                }
-            }
+  "config": {
+    "abort": {
+      "already_configured": "Устройство уже настроено"
+    },
+    "error": {
+      "cannot_connect": "Не удалось подключиться",
+      "invalid_auth": "Неверные учетные данные",
+      "unknown": "Неизвестная ошибка"
+    },
+    "step": {
+      "user": {
+        "title": "Настройка аккаунта Carelink",
+        "description": "Запустите внешний скрипт, чтобы получить данные сессии. Эти данные можно скопировать в файл и положить в директорию интеграции Carelink, либо ввести значения параметров вручную в эту форму. Если вы входите через Carelink Care Partner, укажите Patient ID — это должен быть основной логин Carelink. Интервал сканирования задает количество секунд между опросами данных.",
+        "data": {
+          "scan_interval": "Интервал сканирования в секундах (30-300)",
+          "cl_token": "Access Token (опционально)",
+          "cl_refresh_token": "Refresh Token (опционально)",
+          "cl_client_id": "Client ID (опционально)",
+          "cl_client_secret": "Client Secret (опционально)",
+          "cl_mag_identifier": "Mag Identifier (опционально)",
+          "patientId": "Patient ID (опционально)",
+          "nightscout_url": "URL Nightscout (опционально)",
+          "nightscout_api": "Nightscout API Secret (опционально)"
         }
+      },
+      "fallback": {
+        "title": "Резерв по уведомлению телефона",
+        "description": "Необязательно. Если CareLink недоступен или значение глюкозы старше заданного предела, статусное уведомление MiniMed Mobile из приложения Android Companion может передать последнее числовое значение. Оставьте сущность уведомления пустой, чтобы резерв был выключен.",
+        "data": {
+          "phone_notification_entity": "Сущность последнего уведомления телефона",
+          "phone_active_notifications_entity": "Сущность числа активных уведомлений",
+          "fallback_stale_minutes": "Считать глюкозу устаревшей через (минуты)",
+          "fallback_high_limit_entity": "Сущность верхнего предела глюкозы (mg/dL)",
+          "fallback_low_limit_entity": "Сущность нижнего предела глюкозы (mg/dL)",
+          "fallback_simulate_entity": "Сущность имитации недоступности CareLink"
+        }
+      }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Резерв по уведомлению телефона",
+        "description": "Необязательно. Оставьте сущность уведомления пустой, чтобы выключить резерв. Сущность активных уведомлений используется, только если другое приложение перезаписало последнее уведомление. Сущности пределов должны содержать число в mg/dL. Сущность имитации — это input_boolean.",
+        "data": {
+          "phone_notification_entity": "Сущность последнего уведомления телефона",
+          "phone_active_notifications_entity": "Сущность числа активных уведомлений",
+          "fallback_stale_minutes": "Считать глюкозу устаревшей через (минуты)",
+          "fallback_high_limit_entity": "Сущность верхнего предела глюкозы (mg/dL)",
+          "fallback_low_limit_entity": "Сущность нижнего предела глюкозы (mg/dL)",
+          "fallback_simulate_entity": "Сущность имитации недоступности CareLink"
+        }
+      }
+    }
+  }
 }

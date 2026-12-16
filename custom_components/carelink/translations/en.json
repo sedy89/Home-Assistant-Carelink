@@ -1,29 +1,57 @@
 {
-    "config": {
-        "abort": {
-            "already_configured": "Device is already configured"
-        },
-        "error": {
-            "cannot_connect": "Failed to connect",
-            "invalid_auth": "Invalid authentication",
-            "unknown": "Unexpected error"
-        },
-        "step": {
-            "user": {
-                "title": "Setup your Carelink account",
-                "description": "Run the external script to get the session information. These can be copied as a file into the Carelink Integration directory, or the values ??of the parameters can be entered into this mask. If you are logging in with a Carelink Care Partner account, please provide Patient ID. This should be the primary Carelink account username. The Scan Interval determines the number of seconds before the data is collected again.",
-                "data": {
-                    "scan_interval": "Scan Interval in seconds (30-300)",
-                    "cl_token": "Access Token (Optional)",
-                    "cl_refresh_token": "Refresh Token (Optional)",
-                    "cl_client_id": "Client ID (Optional)",
-                    "cl_client_secret": "Client Secret (Optional)",
-                    "cl_mag_identifier": "Mag Identifier (Optional)",
-                    "patientId": "Patient ID (Optional)",
-                    "nightscout_url": "Nightscout URL (Optional)",
-                    "nightscout_api": "Nightscout API Secret (Optional)"
-                }
-            }
+  "config": {
+    "abort": {
+      "already_configured": "Device is already configured"
+    },
+    "error": {
+      "cannot_connect": "Failed to connect",
+      "invalid_auth": "Invalid authentication",
+      "unknown": "Unexpected error"
+    },
+    "step": {
+      "user": {
+        "title": "Setup your Carelink account",
+        "description": "Run the external script to get the session information. These can be copied as a file into the Carelink Integration directory, or the values ??of the parameters can be entered into this mask. If you are logging in with a Carelink Care Partner account, please provide Patient ID. This should be the primary Carelink account username. The Scan Interval determines the number of seconds before the data is collected again.",
+        "data": {
+          "scan_interval": "Scan Interval in seconds (30-300)",
+          "cl_token": "Access Token (Optional)",
+          "cl_refresh_token": "Refresh Token (Optional)",
+          "cl_client_id": "Client ID (Optional)",
+          "cl_client_secret": "Client Secret (Optional)",
+          "cl_mag_identifier": "Mag Identifier (Optional)",
+          "patientId": "Patient ID (Optional)",
+          "nightscout_url": "Nightscout URL (Optional)",
+          "nightscout_api": "Nightscout API Secret (Optional)"
         }
+      },
+      "fallback": {
+        "title": "Phone notification fallback",
+        "description": "Optional. When CareLink is unavailable or its glucose reading is older than the stale limit, a MiniMed Mobile status notification from the Android Companion app can supply the latest numeric glucose. Leave the phone notification entity empty to keep the fallback off.",
+        "data": {
+          "phone_notification_entity": "Phone last notification entity",
+          "phone_active_notifications_entity": "Phone active notification count entity",
+          "fallback_stale_minutes": "Treat glucose as stale after (minutes)",
+          "fallback_high_limit_entity": "High glucose limit entity (mg/dL)",
+          "fallback_low_limit_entity": "Low glucose limit entity (mg/dL)",
+          "fallback_simulate_entity": "Simulate CareLink outage entity"
+        }
+      }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Phone notification fallback",
+        "description": "Optional. Leave the phone notification entity empty to disable the fallback. The active notification count entity is used only when another app overwrites the last notification. High and low limit entities must report a number in mg/dL. The simulate entity is an input_boolean; turn it on to exercise the same fallback path without waiting for an outage.",
+        "data": {
+          "phone_notification_entity": "Phone last notification entity",
+          "phone_active_notifications_entity": "Phone active notification count entity",
+          "fallback_stale_minutes": "Treat glucose as stale after (minutes)",
+          "fallback_high_limit_entity": "High glucose limit entity (mg/dL)",
+          "fallback_low_limit_entity": "Low glucose limit entity (mg/dL)",
+          "fallback_simulate_entity": "Simulate CareLink outage entity"
+        }
+      }
+    }
+  }
 }

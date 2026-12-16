@@ -75,6 +75,43 @@ It should be able to do so within one week of the last refresh.
 The scan interval of the integration can be configured during the integration setup.
 User can configure anything between 30 and 300 seconds. Default is 60 seconds.
 
+### Phone notification fallback (optional)
+
+When Medtronic CareLink is unavailable, or its glucose timestamp is older than a configured number of minutes, the integration can read a live MiniMed Mobile status notification from the Home Assistant Android Companion app. As soon as CareLink returns a fresh reading, the integration switches back to CareLink on the next poll.
+
+The fallback is off until a phone notification entity is set. Config entries created before this option existed keep working with no changes.
+
+During setup the fallback step can be left blank. Later, open **Settings → Devices & services → Carelink → Configure** and set:
+
+| Option | Purpose |
+| --- | --- |
+| Phone last notification entity | Android Companion `last_notification` sensor. Example: `sensor.phone_last_notification`. |
+| Phone active notification count entity | Optional backup when another app overwrites the last notification. Example: `sensor.phone_active_notification_count`. Enable the Companion option that includes notification contents in this sensor's attributes. |
+| Treat glucose as stale after (minutes) | Age after which a CareLink or phone reading is too old to use. Default `12`, allowed range `5`–`60`. |
+| High glucose limit entity (mg/dL) | Optional `sensor` or `input_number` holding the active high limit in mg/dL. |
+| Low glucose limit entity (mg/dL) | Optional `sensor` or `input_number` holding the active low limit in mg/dL. |
+| Simulate CareLink outage entity | Optional `input_boolean`. While it is `on`, CareLink is treated as unavailable so the fallback path can be tested. |
+
+Only a MiniMed Mobile status notification (`com.medtronic.diabetes.minimedmobile` and a status channel, or the same status format) with a numeric glucose value is accepted. Values may be mg/dL or mmol/L. Trend arrows (`↑`, `↑↑`, `↑↑↑`, `↓`, `↓↓`, `↓↓↓`) and an active insulin amount (`U` or `IE`, with `.` or `,`) are used when they are present. Non-numeric states such as `---`, connecting, or updating are ignored. If the phone has no fresh numeric reading, CareLink's unavailable or stale result is left unchanged so existing stale-data and connection alarms still run.
+
+While the fallback is active, the connection sensors are reported on, because a fresh numeric phone reading shows that the phone is receiving pump and sensor data. If a high or low limit entity currently holds a number, glucose outside that limit sets **Active Notification** to a simulated high or low alert. The alert clears when glucose is back inside the configured limits.
+
+The sensor named **Data source** reports `carelink` or `phone_fallback`. The same value is also the `data_source` attribute on both glucose sensors, so a dashboard badge or an automation can follow the switch:
+
+```yaml
+trigger:
+  - platform: state
+    entity_id: sensor.data_source
+    to: "phone_fallback"
+action:
+  - service: persistent_notification.create
+    data:
+      title: Glucose source
+      message: Phone notification fallback is active.
+```
+
+Use the entity id Home Assistant assigned to the Data source sensor if it differs from the example above. A trigger with `to: "carelink"` reports that CareLink has recovered.
+
 ### Nightscout
 To use the Nightscout uploader, it is mandatory to provide the Nightscout URL and the Nightscout API secret.
 The Nightscout uploader can upload all SG data and add Treatments with the amount of carbs and insulin.
