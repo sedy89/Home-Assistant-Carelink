@@ -23,6 +23,34 @@
                     "nightscout_url": "Nightscout URL (Optioneel)",
                     "nightscout_api": "Nightscout API Secret (Optioneel)"
                 }
+            },
+            "fallback": {
+                "title": "Terugval via telefoonmelding",
+                "description": "Optioneel. Als CareLink niet beschikbaar is of de glucosewaarde ouder is dan de limiet, kan een MiniMed Mobile-statusmelding van de Android Companion-app de laatste numerieke waarde leveren. Laat de meldingsentiteit leeg om de terugval uit te laten.",
+                "data": {
+                    "phone_notification_entity": "Entiteit laatste telefoonmelding",
+                    "phone_active_notifications_entity": "Entiteit aantal actieve meldingen",
+                    "fallback_stale_minutes": "Glucose als verouderd beschouwen na (minuten)",
+                    "fallback_high_limit_entity": "Entiteit hoge glucoselimiet (mg/dL)",
+                    "fallback_low_limit_entity": "Entiteit lage glucoselimiet (mg/dL)",
+                    "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren"
+                }
+            }
+        },
+        "options": {
+            "step": {
+                "init": {
+                    "title": "Terugval via telefoonmelding",
+                    "description": "Optioneel. Laat de meldingsentiteit leeg om de terugval uit te schakelen. De entiteit met actieve meldingen wordt alleen gebruikt als een andere app de laatste melding overschrijft. Limietentiteiten moeten een getal in mg/dL geven. De simulatie-entiteit is een input_boolean.",
+                    "data": {
+                        "phone_notification_entity": "Entiteit laatste telefoonmelding",
+                        "phone_active_notifications_entity": "Entiteit aantal actieve meldingen",
+                        "fallback_stale_minutes": "Glucose als verouderd beschouwen na (minuten)",
+                        "fallback_high_limit_entity": "Entiteit hoge glucoselimiet (mg/dL)",
+                        "fallback_low_limit_entity": "Entiteit lage glucoselimiet (mg/dL)",
+                        "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren"
+                    }
+                }
             }
         }
     }

@@ -23,6 +23,34 @@
                     "nightscout_url": "Nightscout URL (facultatif)",
                     "nightscout_api": "Nightscout API Secret (facultatif)"
                 }
+            },
+            "fallback": {
+                "title": "Repli sur la notification du téléphone",
+                "description": "Facultatif. Lorsque CareLink est indisponible ou que la glycémie est plus ancienne que la limite, une notification d'état MiniMed Mobile de l'application Companion Android peut fournir la dernière valeur numérique. Laissez l'entité de notification vide pour désactiver le repli.",
+                "data": {
+                    "phone_notification_entity": "Entité de la dernière notification du téléphone",
+                    "phone_active_notifications_entity": "Entité du nombre de notifications actives",
+                    "fallback_stale_minutes": "Considérer la glycémie comme périmée après (minutes)",
+                    "fallback_high_limit_entity": "Entité du seuil haut (mg/dL)",
+                    "fallback_low_limit_entity": "Entité du seuil bas (mg/dL)",
+                    "fallback_simulate_entity": "Entité de simulation d'une panne CareLink"
+                }
+            }
+        },
+        "options": {
+            "step": {
+                "init": {
+                    "title": "Repli sur la notification du téléphone",
+                    "description": "Facultatif. Laissez l'entité de notification vide pour désactiver le repli. L'entité des notifications actives sert seulement si une autre application remplace la dernière notification. Les entités de seuil doivent fournir un nombre en mg/dL. L'entité de simulation est un input_boolean.",
+                    "data": {
+                        "phone_notification_entity": "Entité de la dernière notification du téléphone",
+                        "phone_active_notifications_entity": "Entité du nombre de notifications actives",
+                        "fallback_stale_minutes": "Considérer la glycémie comme périmée après (minutes)",
+                        "fallback_high_limit_entity": "Entité du seuil haut (mg/dL)",
+                        "fallback_low_limit_entity": "Entité du seuil bas (mg/dL)",
+                        "fallback_simulate_entity": "Entité de simulation d'une panne CareLink"
+                    }
+                }
             }
         }
     }

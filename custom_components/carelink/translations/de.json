@@ -23,6 +23,34 @@
           "nightscout_url": "Nightscout URL (optional)",
           "nightscout_api": "Nightscout API Secret (optional)"
         }
+      },
+      "fallback": {
+        "title": "Telefon-Benachrichtigung als Ersatz",
+        "description": "Optional. Wenn CareLink nicht erreichbar ist oder der Glukosewert älter als das Stale-Limit ist, kann eine MiniMed-Mobile-Statusbenachrichtigung der Android-Companion-App den aktuellen Zahlenwert liefern. Lassen Sie die Entität der letzten Benachrichtigung leer, um den Ersatz auszuschalten.",
+        "data": {
+          "phone_notification_entity": "Entität der letzten Telefon-Benachrichtigung",
+          "phone_active_notifications_entity": "Entität der aktiven Benachrichtigungen",
+          "fallback_stale_minutes": "Glukose als veraltet behandeln nach (Minuten)",
+          "fallback_high_limit_entity": "Entität oberes Glukose-Limit (mg/dL)",
+          "fallback_low_limit_entity": "Entität unteres Glukose-Limit (mg/dL)",
+          "fallback_simulate_entity": "Entität zum Simulieren eines CareLink-Ausfalls"
+        }
+      }
+    },
+    "options": {
+      "step": {
+        "init": {
+          "title": "Telefon-Benachrichtigung als Ersatz",
+          "description": "Optional. Lassen Sie die Entität der letzten Benachrichtigung leer, um den Ersatz auszuschalten. Die Entität der aktiven Benachrichtigungen wird nur genutzt, wenn eine andere App die letzte Benachrichtigung überschreibt. Die Limit-Entitäten müssen eine Zahl in mg/dL liefern. Die Simulations-Entität ist ein input_boolean.",
+          "data": {
+            "phone_notification_entity": "Entität der letzten Telefon-Benachrichtigung",
+            "phone_active_notifications_entity": "Entität der aktiven Benachrichtigungen",
+            "fallback_stale_minutes": "Glukose als veraltet behandeln nach (Minuten)",
+            "fallback_high_limit_entity": "Entität oberes Glukose-Limit (mg/dL)",
+            "fallback_low_limit_entity": "Entität unteres Glukose-Limit (mg/dL)",
+            "fallback_simulate_entity": "Entität zum Simulieren eines CareLink-Ausfalls"
+          }
+        }
       }
     }
   }
