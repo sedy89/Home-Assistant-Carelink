@@ -127,10 +127,10 @@ class NightscoutUploader:
         date_string = dt.isoformat()
         return date, date_string
 
-    async def __setDeviceStatus(self, rawdata):
+    async def __setDeviceStatus(self, rawdata, tz):
         printdbg("__setDeviceStatus()")
         try:
-            data = self.__getDeviceStatus(rawdata)
+            data = self.__getDeviceStatus(rawdata, tz)
         except Exception as error:
             printdbg(f"__setDeviceStatus() exeption: {error}")
             data = []
@@ -395,35 +395,58 @@ class NightscoutUploader:
             amount = insulin
         if amount is None:
             amount = rawdata.get("active_insulin")
-        return self.__numeric(amount, minimum=0)
+        rounded = self.__numeric(amount, minimum=0)
+        if rounded is None:
+            return None
+        return round(rounded, 2)
 
-    def __as_utc_iso(self, value):
-        """Parse a timestamp into an ISO-8601 UTC string."""
+    def __format_utc(self, moment):
+        """Format an aware datetime as UTC with a Z suffix."""
+        utc = moment.astimezone(timezone.utc).replace(microsecond=0)
+        return utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def __as_utc_iso(self, value, local_tz=None):
+        """Parse a timestamp into an ISO-8601 UTC string.
+
+        CareLink writes pump-local times with a fake ``-00:00`` suffix.
+        Those values, and naive timestamps, use ``local_tz`` before conversion
+        to UTC. ``Z``, a real numeric offset, and epoch milliseconds stay UTC.
+        """
         if value is None or value == "":
             return None
+        zone = local_tz or timezone.utc
         if isinstance(value, datetime):
-            moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-            return moment.astimezone(timezone.utc).isoformat()
+            moment = value if value.tzinfo else value.replace(tzinfo=zone)
+            return self.__format_utc(moment)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             number = float(value)
             if number > 10_000_000_000:
                 number = number / 1000.0
             try:
-                return datetime.fromtimestamp(number, tz=timezone.utc).isoformat()
+                return self.__format_utc(datetime.fromtimestamp(number, tz=timezone.utc))
             except (OverflowError, OSError, ValueError):
                 return None
         if isinstance(value, str):
-            text = value.strip().replace("Z", "+00:00").replace(".000-00:00", "+00:00")
+            text = value.strip()
+            treat_as_local = False
+            if text.endswith(".000-00:00"):
+                text = text[: -len(".000-00:00")]
+                treat_as_local = True
+            elif text.endswith("-00:00"):
+                text = text[: -len("-00:00")]
+                treat_as_local = True
+            elif text.endswith("Z"):
+                text = text[:-1] + "+00:00"
             try:
                 moment = datetime.fromisoformat(text)
             except ValueError:
                 return None
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            return moment.astimezone(timezone.utc).isoformat()
+            if treat_as_local or moment.tzinfo is None:
+                moment = moment.replace(tzinfo=zone)
+            return self.__format_utc(moment)
         return None
 
-    def __device_status_created_at(self, rawdata):
+    def __device_status_created_at(self, rawdata, local_tz=None):
         candidates = []
         insulin = rawdata.get("activeInsulin")
         if isinstance(insulin, dict):
@@ -437,12 +460,12 @@ class NightscoutUploader:
         if isinstance(attributes, dict):
             candidates.append(attributes.get("last_update"))
         for candidate in candidates:
-            created_at = self.__as_utc_iso(candidate)
+            created_at = self.__as_utc_iso(candidate, local_tz)
             if created_at:
                 return created_at
-        return datetime.now(timezone.utc).isoformat()
+        return self.__format_utc(datetime.now(timezone.utc))
 
-    def __getDeviceStatus(self, rawdata):
+    def __getDeviceStatus(self, rawdata, local_tz=None):
         """Build a Nightscout devicestatus record.
 
         Active insulin is sent as pump.iob. Reservoir is the remaining
@@ -479,7 +502,7 @@ class NightscoutUploader:
 
         record = {
             "device": self.__device_name(rawdata),
-            "created_at": self.__device_status_created_at(rawdata),
+            "created_at": self.__device_status_created_at(rawdata, local_tz),
         }
         if pump:
             record["pump"] = pump
@@ -509,7 +532,7 @@ class NightscoutUploader:
         if not isinstance(recent_data, dict):
             recent_data = {}
         # Sending device status
-        response = await self.__setDeviceStatus(recent_data)
+        response = await self.__setDeviceStatus(recent_data, tz)
         if response:
             printdbg("sending device status was ok")
         # Sending all SGS
