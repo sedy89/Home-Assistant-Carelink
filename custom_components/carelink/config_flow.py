@@ -45,29 +45,23 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
-def _empty_as_blank(value: Any) -> str:
-    """Store a cleared form field as an empty string."""
-    if value is None:
-        return ""
-    return str(value)
-
-
-_TEXT = vol.All(vol.Any(str, None), _empty_as_blank)
-
-
 def build_fallback_schema(current: FallbackSettings | None = None) -> vol.Schema:
-    """Schema for the optional phone-notification fallback settings."""
+    """Schema for the optional phone-notification fallback settings.
+
+    Validators stay limited to types and voluptuous helpers. Home Assistant
+    cannot serialize a custom function into the options form.
+    """
     current = current or fallback_settings({}, {})
     return vol.Schema(
         {
             vol.Optional(
                 CONF_PHONE_NOTIFICATION_ENTITY,
                 default=current.phone_notification_entity,
-            ): _TEXT,
+            ): str,
             vol.Optional(
                 CONF_PHONE_ACTIVE_NOTIFICATIONS_ENTITY,
                 default=current.phone_active_notifications_entity,
-            ): _TEXT,
+            ): str,
             vol.Optional(
                 CONF_FALLBACK_STALE_MINUTES,
                 default=current.stale_minutes or DEFAULT_FALLBACK_STALE_MINUTES,
@@ -78,15 +72,15 @@ def build_fallback_schema(current: FallbackSettings | None = None) -> vol.Schema
             vol.Optional(
                 CONF_FALLBACK_HIGH_LIMIT_ENTITY,
                 default=current.high_limit_entity,
-            ): _TEXT,
+            ): str,
             vol.Optional(
                 CONF_FALLBACK_LOW_LIMIT_ENTITY,
                 default=current.low_limit_entity,
-            ): _TEXT,
+            ): str,
             vol.Optional(
                 CONF_FALLBACK_SIMULATE_ENTITY,
                 default=current.simulate_entity,
-            ): _TEXT,
+            ): str,
         }
     )
 
@@ -135,8 +129,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
     ) -> config_entries.OptionsFlow:
-        """Return the options flow."""
-        return CarelinkOptionsFlow(config_entry)
+        """Return the options flow.
+
+        The config entry is available later as the read-only OptionsFlow.config_entry
+        property. It must not be assigned here.
+        """
+        return CarelinkOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -181,7 +179,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_create_entry(title="Carelink", data=data)
 
 
-class CarelinkOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
+class CarelinkOptionsFlow(config_entries.OptionsFlow):
     """Change the optional phone notification fallback without touching credentials."""
 
     async def async_step_init(
@@ -194,7 +192,8 @@ class CarelinkOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
                 data=clean_fallback_options(user_input),
             )
 
-        current = fallback_settings(self.config_entry.data, self.options)
+        entry = self.config_entry
+        current = fallback_settings(entry.data, entry.options)
         return self.async_show_form(
             step_id="init",
             data_schema=build_fallback_schema(current),
