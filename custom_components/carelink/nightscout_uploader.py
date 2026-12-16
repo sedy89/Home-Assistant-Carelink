@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -360,17 +360,130 @@ class NightscoutUploader:
             trend = "NOT COMPUTABLE"
         return trend, delta
 
+    def __numeric(self, value, minimum=None):
+        """Return a finite float, or None when the value is not usable."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, str):
+            value = value.strip().replace(",", ".")
+            if not value:
+                return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        if minimum is not None and number < minimum:
+            return None
+        return number
+
+    def __device_name(self, rawdata):
+        info = rawdata.get("medicalDeviceInformation")
+        if isinstance(info, dict):
+            model = info.get("modelNumber")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+        return "CareLink"
+
+    def __active_insulin_amount(self, rawdata):
+        insulin = rawdata.get("activeInsulin")
+        amount = None
+        if isinstance(insulin, dict):
+            amount = insulin.get("amount")
+        elif insulin is not None:
+            amount = insulin
+        if amount is None:
+            amount = rawdata.get("active_insulin")
+        return self.__numeric(amount, minimum=0)
+
+    def __as_utc_iso(self, value):
+        """Parse a timestamp into an ISO-8601 UTC string."""
+        if value is None or value == "":
+            return None
+        if isinstance(value, datetime):
+            moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return moment.astimezone(timezone.utc).isoformat()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            number = float(value)
+            if number > 10_000_000_000:
+                number = number / 1000.0
+            try:
+                return datetime.fromtimestamp(number, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                return None
+        if isinstance(value, str):
+            text = value.strip().replace("Z", "+00:00").replace(".000-00:00", "+00:00")
+            try:
+                moment = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.astimezone(timezone.utc).isoformat()
+        return None
+
+    def __device_status_created_at(self, rawdata):
+        candidates = []
+        insulin = rawdata.get("activeInsulin")
+        if isinstance(insulin, dict):
+            candidates.append(insulin.get("datetime"))
+        last_sg = rawdata.get("lastSG")
+        if isinstance(last_sg, dict):
+            candidates.append(last_sg.get("timestamp"))
+        candidates.append(rawdata.get("lastMedicalDeviceDataUpdateServerTime"))
+        candidates.append(rawdata.get("last_sg_timestamp"))
+        attributes = rawdata.get("active_insulin_attributes")
+        if isinstance(attributes, dict):
+            candidates.append(attributes.get("last_update"))
+        for candidate in candidates:
+            created_at = self.__as_utc_iso(candidate)
+            if created_at:
+                return created_at
+        return datetime.now(timezone.utc).isoformat()
+
     def __getDeviceStatus(self, rawdata):
-        return [dict(
-            device=rawdata["medicalDeviceInformation"]["modelNumber"],
-            pump=dict(
-                battery=dict(
-                    status=rawdata["conduitBatteryStatus"],
-                    voltage=rawdata["conduitBatteryLevel"]),
-                reservoir=rawdata["activeInsulin"]["amount"],
-                status=dict(
-                    status=rawdata["systemStatusMessage"],
-                    suspended=rawdata["pumpSuspended"])))]
+        """Build a Nightscout devicestatus record.
+
+        Active insulin is sent as pump.iob. Reservoir is the remaining
+        insulin units, and is omitted when CareLink did not provide it.
+        """
+        if not isinstance(rawdata, dict):
+            rawdata = {}
+
+        pump = {}
+        amount = self.__active_insulin_amount(rawdata)
+        if amount is not None:
+            pump["iob"] = {"bolusiob": amount}
+
+        reservoir = self.__numeric(rawdata.get("reservoirRemainingUnits"))
+        if reservoir is not None:
+            pump["reservoir"] = reservoir
+
+        battery = {}
+        if rawdata.get("conduitBatteryStatus") is not None:
+            battery["status"] = rawdata.get("conduitBatteryStatus")
+        battery_level = self.__numeric(rawdata.get("conduitBatteryLevel"))
+        if battery_level is not None:
+            battery["voltage"] = battery_level
+        if battery:
+            pump["battery"] = battery
+
+        status = {}
+        if rawdata.get("systemStatusMessage") is not None:
+            status["status"] = rawdata.get("systemStatusMessage")
+        if "pumpSuspended" in rawdata and rawdata.get("pumpSuspended") is not None:
+            status["suspended"] = rawdata.get("pumpSuspended")
+        if status:
+            pump["status"] = status
+
+        record = {
+            "device": self.__device_name(rawdata),
+            "created_at": self.__device_status_created_at(rawdata),
+        }
+        if pump:
+            record["pump"] = pump
+        return [record]
 
     def __getSGSEntries(self, sgs, tz):
         result = list()
@@ -393,6 +506,8 @@ class NightscoutUploader:
         return result
 
     async def __slice_recent_data_for_transmission(self, recent_data, tz):
+        if not isinstance(recent_data, dict):
+            recent_data = {}
         # Sending device status
         response = await self.__setDeviceStatus(recent_data)
         if response:
@@ -419,17 +534,18 @@ class NightscoutUploader:
                 printdbg("sending auto bolus was ok")
         else:
             printdbg("No markers data found")
-        if "notificationHistory" not in recent_data:
+        notification_history = recent_data.get("notificationHistory") if isinstance(recent_data, dict) else None
+        if notification_history:
             # Sending alarms
-            response = await self.__setAlarms(recent_data["notificationHistory"], tz)
+            response = await self.__setAlarms(notification_history, tz)
             if response:
                 printdbg("sending alarm notifications was ok")
             # Sending messages
-            response = await self.__setMsgs(recent_data["notificationHistory"], tz)
+            response = await self.__setMsgs(notification_history, tz)
             if response:
                 printdbg("sending message notifications was ok")
             # Sending alerts
-            response = await self.__setAlerts(recent_data["notificationHistory"], tz)
+            response = await self.__setAlerts(notification_history, tz)
             if response:
                 printdbg("sending alert notifications was ok")
         else:
