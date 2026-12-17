@@ -89,7 +89,7 @@ from .const import (
     DATA_SOURCE_PHONE_FALLBACK,
     MS_TIMEZONE_TO_IANA_MAP,
     SENSOR_KEY_TIME_TO_NEXT_CALIB_HOURS,
-    CARELINK_CODE_MAP,
+    carelink_message_id,
 )
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
@@ -398,7 +398,9 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             date_time_local = convert_date_to_isodate(last_alarm["dateTime"])
 
             last_alarm["dateTime"]=date_time_local
-            last_alarm["messageId"] = CARELINK_CODE_MAP.setdefault(int(last_alarm["faultId"]), "UNKNOWN")
+            # Numeric and string faultIds. Does not mutate CARELINK_CODE_MAP.
+            # Ported from yo-han/Home-Assistant-Carelink#134.
+            last_alarm["messageId"] = carelink_message_id(last_alarm.get("faultId"))
             
             data[SENSOR_KEY_LAST_ALARM] = date_time_local.replace(tzinfo=timezone)
             data[SENSOR_KEY_LAST_ALARM_ATTRS] = last_alarm

@@ -182,6 +182,13 @@ Enable the Nightscout `iob` and `pump` plugins to display both values.
 - Alerts
 - Messages
 
+#### Alarm names
+`sensor.last_alarm` and `sensor.active_notification` store a `messageId`. The Nightscout note for that alarm is the same id with the `BC_SID_` or `BC_MESSAGE_` prefix removed.
+
+Known numeric `faultId` values keep their existing names. Added names use that same style. They are community labels taken from public CareLink follower tables. String handling for ids such as `alert.sg.threshold.low` is ported from [@yo-han](https://github.com/yo-han)'s [Home-Assistant-Carelink#134](https://github.com/yo-han/Home-Assistant-Carelink/pull/134).
+
+An unmapped numeric code is `UNKNOWN_<faultId>` in Home Assistant and in Nightscout, for example `UNKNOWN_900`. A non-numeric id is shown as CareLink sent it. A missing id is `UNKNOWN`. To ask for a new code, open an issue with the `faultId`, the alert type (alarm, alert, or message), and the text shown on the pump. Leave out account names, serial numbers, and glucose values.
+
 ## Enable debug logging
 
 The [logger](https://www.home-assistant.io/integrations/logger/) integration lets you define the level of logging activities in Home Assistant. Turning on debug mode will show more information about unsupported devices in your logbook.

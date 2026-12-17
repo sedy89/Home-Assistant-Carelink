@@ -500,23 +500,140 @@ BINARY_SENSORS = (
     ),
 )
 
+# CareLink faultId -> messageId.
+#
+# messageId is stored on the last-alarm and active-notification sensors.
+# Nightscout notes use the same id with the BC_SID_ / BC_MESSAGE_ prefix removed.
+# BC_* strings follow the original map's style. They are community labels:
+# Medtronic does not publish official resource ids for these newer codes.
+#
+# Wording for codes added here comes from public follower tables:
+# - xDrip TextMap.java (NightscoutFoundation/xDrip)
+# - CareLinkJavaClient TextMap.java (same table as xDrip)
+# - m5-minimed-monitor faultIdTable (same table as xDrip)
+# - CGM.NET MiniMed Alerts.cs, when that enum names a code the follower
+#   table only folds into a generic bucket
+#
+# Labels that were already shipped are unchanged, including where a follower
+# table would collapse them into a different sentence (780/781, 798, 820).
+# Aliases that the tables fold onto one sentence share one label. Codes that
+# are only published as a generic catch-all (the large 002, 024, 037, and 062
+# groups), or where the sources disagree (789), are left unmapped so
+# carelink_message_id() can report UNKNOWN_<faultId>.
+#
+# The lookup never writes into this map. Non-numeric faultIds are handled in
+# carelink_message_id(), ported from yo-han/Home-Assistant-Carelink#134.
 CARELINK_CODE_MAP = {
-    817 : "BC_SID_SG_APPROACH_HIGH_LIMIT_CHECK_BG",
-    776 : "BC_SID_WAIT_AT_LEAST_15_MINUTES",
-    780 : "BC_SID_MOVE_PUMP_CLOSER_TO_MINILINK",
-    781 : "BC_SID_MOVE_AWAY_FROM_ELECTR_DEVICES",
-    795 : "BC_SID_ENSURE_CONNECTION_SECURE",
-    820 : "BC_MESSAGE_BASAL_STARTED",
-    798 : "BC_SID_IF_NEW_SENSR_SELCT_START_NEW_ELSE_REWIND",
-    775 : "BC_SID_CHECK_BG_AND_CALIBRATE_SENSOR",
-    869 : "BC_SID_CHECK_BG_AND_CALIBRATE_SENSOR_TO_RECEIVE",
-    817 : "BC_SID_SG_APPROACH_HIGH_LIMIT_CHECK_BG",
-    784 : "BC_SID_SG_RISE_RAPID",
-    105 : "BC_MESSAGE_TIME_REMAINING_CHANGE_RESERVOIR",
-    816 : "BC_SID_HIGH_SG_CHECK_BG",
-    827 : "BC_MESSAGE_SG_UNDER_50_MG_DL",
-    802 : "BC_SID_LOW_SD_CHECK_BG"
+    2: "BC_MESSAGE_PUMP_ERROR_DELIVERY_STOPPED",
+    6: "BC_MESSAGE_PUMP_BATTERY_OUT_LIMIT",
+    7: "BC_MESSAGE_DELIVERY_STOPPED_CHECK_BG",
+    # CGM.NET names 8 separately. The follower table folds it into 7.
+    8: "BC_MESSAGE_NO_DELIVERY_AFTER_ESTIMATE",
+    11: "BC_MESSAGE_REPLACE_PUMP_BATTERY_NOW",
+    12: "BC_MESSAGE_AUTO_SUSPEND_LIMIT_DELIVERY_STOPPED",
+    24: "BC_MESSAGE_CRITICAL_PUMP_ERROR_STOP_PUMP_USE",
+    25: "BC_MESSAGE_PUMP_POWER_ERROR_RECORD_SETTINGS",
+    29: "BC_MESSAGE_PUMP_RESTARTED_DELIVERY_STOPPED",
+    37: "BC_MESSAGE_PUMP_MOTOR_ERROR_DELIVERY_STOPPED",
+    51: "BC_MESSAGE_BOLUS_STOPPED",
+    52: "BC_MESSAGE_DELIVERY_LIMIT_EXCEEDED_CHECK_BG",
+    57: "BC_MESSAGE_PUMP_BATTERY_NOT_COMPATIBLE",
+    58: "BC_MESSAGE_INSERT_NEW_AA_BATTERY",
+    61: "BC_MESSAGE_PUMP_BUTTON_ERROR_DELIVERY_STOPPED",
+    62: "BC_MESSAGE_NEW_NOTIFICATION_FROM_PUMP",
+    66: "BC_MESSAGE_NO_RESERVOIR_DURING_SET_CHANGE",
+    69: "BC_MESSAGE_LOADING_INCOMPLETE_DURING_SET_CHANGE",
+    # 73 is "Replace Pump Battery Now", the same sentence as 11.
+    73: "BC_MESSAGE_REPLACE_PUMP_BATTERY_NOW",
+    77: "BC_MESSAGE_PUMP_SETTINGS_ERROR_DELIVERY_STOPPED",
+    84: "BC_MESSAGE_PUMP_BATTERY_REMOVED_REPLACE_BATTERY",
+    100: "BC_MESSAGE_BOLUS_ENTRY_TIMED_OUT",
+    103: "BC_MESSAGE_BG_CHECK_REMINDER",
+    104: "BC_MESSAGE_REPLACE_PUMP_BATTERY_SOON",
+    105: "BC_MESSAGE_TIME_REMAINING_CHANGE_RESERVOIR",
+    # Follower tables treat 106 as the same reservoir alert as 105.
+    106: "BC_MESSAGE_TIME_REMAINING_CHANGE_RESERVOIR",
+    107: "BC_MESSAGE_MISSED_MEAL_BOLUS_REMINDER",
+    109: "BC_MESSAGE_SET_CHANGE_REMINDER",
+    110: "BC_SID_SILENCED_SENSOR_ALERT_CHECK_ALARM_HISTORY",
+    113: "BC_MESSAGE_RESERVOIR_EMPTY_CHANGE_NOW",
+    117: "BC_MESSAGE_ACTIVE_INSULIN_CLEARED",
+    130: "BC_MESSAGE_REWIND_REQUIRED_DELIVERY_STOPPED",
+    140: "BC_MESSAGE_DELIVERY_SUSPENDED_CONNECT_INFUSION_SET",
+    775: "BC_SID_CHECK_BG_AND_CALIBRATE_SENSOR",
+    776: "BC_SID_WAIT_AT_LEAST_15_MINUTES",
+    777: "BC_SID_CHANGE_SENSOR",
+    # 778 is Change Sensor in both the follower table and CGM.NET Alerts.
+    778: "BC_SID_CHANGE_SENSOR",
+    779: "BC_SID_RECHARGE_TRANSMITTER_NOW",
+    780: "BC_SID_MOVE_PUMP_CLOSER_TO_MINILINK",
+    781: "BC_SID_MOVE_AWAY_FROM_ELECTR_DEVICES",
+    784: "BC_SID_SG_RISE_RAPID",
+    794: "BC_SID_SENSOR_EXPIRED_CHANGE_SENSOR",
+    795: "BC_SID_ENSURE_CONNECTION_SECURE",
+    796: "BC_SID_NO_SENSOR_SIGNAL",
+    797: "BC_SID_SENSOR_CONNECTED",
+    798: "BC_SID_IF_NEW_SENSR_SELCT_START_NEW_ELSE_REWIND",
+    801: "BC_SID_DO_NOT_CALIBRATE_WAIT_UP_TO_3_HOURS",
+    802: "BC_SID_LOW_SD_CHECK_BG",
+    803: "BC_SID_LOW_SG_CHECK_BG",
+    805: "BC_SID_SG_APPROACH_LOW_LIMIT_CHECK_BG",
+    # CGM.NET: basal resumed, quiet. The follower table folds 806 into 062.
+    806: "BC_MESSAGE_BASAL_DELIVERY_RESUMED_QUIET",
+    807: "BC_MESSAGE_BASAL_DELIVERY_RESUMED_CHECK_BG",
+    # CGM.NET: basal resumed because maximum suspend was reached.
+    808: "BC_MESSAGE_BASAL_RESUMED_MAX_SUSPEND_REACHED",
+    809: "BC_MESSAGE_SUSPEND_ON_LOW_DELIVERY_STOPPED_CHECK_BG",
+    810: "BC_MESSAGE_SUSPEND_BEFORE_LOW_DELIVERY_STOPPED_CHECK_BG",
+    811: "BC_MESSAGE_SUSPEND_BEFORE_LOW_DELIVERY_STOPPED_CHECK_BG",
+    812: "BC_MESSAGE_CALL_EMERGENCY_ASSISTANCE",
+    814: "BC_MESSAGE_BASAL_RESUMED_SG_STILL_UNDER_LOW_LIMIT_CHECK_BG",
+    815: "BC_MESSAGE_LOW_LIMIT_CHANGED_BASAL_MANUALLY_RESUMED_CHECK_BG",
+    816: "BC_SID_HIGH_SG_CHECK_BG",
+    817: "BC_SID_SG_APPROACH_HIGH_LIMIT_CHECK_BG",
+    819: "BC_MESSAGE_AUTO_MODE_EXIT_BASAL_STARTED_BG_REQUIRED",
+    820: "BC_MESSAGE_BASAL_STARTED",
+    821: "BC_MESSAGE_MINIMUM_DELIVERY_TIMEOUT_BG_REQUIRED",
+    822: "BC_MESSAGE_MAXIMUM_DELIVERY_TIMEOUT_BG_REQUIRED",
+    823: "BC_SID_HIGH_SG_FOR_OVER_1_HOUR",
+    824: "BC_SID_HIGH_SG_FOR_OVER_1_HOUR",
+    827: "BC_MESSAGE_SG_UNDER_50_MG_DL",
+    829: "BC_MESSAGE_BG_REQUIRED",
+    830: "BC_MESSAGE_BG_REQUIRED",
+    831: "BC_MESSAGE_BG_REQUIRED",
+    832: "BC_SID_CALIBRATION_REQUIRED",
+    833: "BC_MESSAGE_CORRECTION_BOLUS_RECOMMENDED",
+    869: "BC_SID_CHECK_BG_AND_CALIBRATE_SENSOR_TO_RECEIVE",
+    870: "BC_SID_RECHARGE_TRANSMITTER_SOON",
 }
+
+
+def carelink_message_id(fault_id) -> str:
+    """Return a stable message id for a CareLink faultId.
+
+    Numeric ids are read from CARELINK_CODE_MAP. The map is never updated.
+    An unmapped number becomes ``UNKNOWN_<faultId>`` (decimal, without
+    padding) so the raw code stays visible in Home Assistant and Nightscout.
+    A non-numeric id, such as a Simplera ``alert.sg.threshold.low``, is
+    already descriptive and is returned unchanged. A missing id becomes
+    ``UNKNOWN``.
+
+    String handling is ported from yo-han/Home-Assistant-Carelink#134.
+    """
+    if isinstance(fault_id, bool) or fault_id is None:
+        return "UNKNOWN"
+    if isinstance(fault_id, int):
+        return CARELINK_CODE_MAP.get(fault_id, f"UNKNOWN_{fault_id}")
+
+    text = str(fault_id).strip()
+    if not text:
+        return "UNKNOWN"
+    try:
+        code = int(text, 10)
+    except (TypeError, ValueError):
+        return text
+    return CARELINK_CODE_MAP.get(code, f"UNKNOWN_{code}")
+
 
 MS_TIMEZONE_TO_IANA_MAP = {
     "Egypt Standard Time": "Africa/Cairo",
