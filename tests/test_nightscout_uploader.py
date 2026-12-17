@@ -18,6 +18,7 @@ def _module(name: str) -> types.ModuleType:
 
 _module("httpx")
 
+from custom_components.carelink.const import CARELINK_CODE_MAP  # noqa: E402
 from custom_components.carelink.nightscout_uploader import (  # noqa: E402
     NightscoutUploader,
 )
@@ -158,3 +159,35 @@ def test_real_offset_and_zulu_timestamps_stay_utc():
     assert _assert_utc_iso(zulu["created_at"]) == datetime(
         2026, 12, 16, 22, 52, 44, tzinfo=timezone.utc
     )
+
+
+def test_alarm_notes_use_the_same_message_ids_as_home_assistant():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    entries = uploader._NightscoutUploader__getMsgEntries(
+        [
+            {"dateTime": "2026-06-01T12:00:00+00:00", "faultId": 794},
+            {"dateTime": "2026-06-01T12:01:00+00:00", "faultId": "831"},
+            {"dateTime": "2026-06-01T12:02:00+00:00", "faultId": 816},
+            {"dateTime": "2026-06-01T12:03:00+00:00", "faultId": 999},
+            {
+                "dateTime": "2026-06-01T12:04:00+00:00",
+                "faultId": "alert.sg.threshold.low",
+                "additionalInfo": {"sg": 180},
+            },
+            {"dateTime": "2026-06-01T12:05:00+00:00"},
+        ],
+        ZoneInfo("UTC"),
+    )
+
+    assert [entry["notes"] for entry in entries] == [
+        "SENSOR_EXPIRED_CHANGE_SENSOR",
+        "BG_REQUIRED",
+        "HIGH_SG_CHECK_BG",
+        "UNKNOWN_999",
+        "alert.sg.threshold.low",
+        "UNKNOWN",
+    ]
+    assert entries[4]["glucose"] == 180.0
+    assert entries[4]["glucoseType"] == "sensor"
+    assert "glucose" not in entries[0]
+    assert 999 not in CARELINK_CODE_MAP

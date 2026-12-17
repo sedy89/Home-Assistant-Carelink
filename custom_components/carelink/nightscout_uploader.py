@@ -8,7 +8,7 @@ import logging
 import httpx
 
 from .const import (
-    CARELINK_CODE_MAP,
+    carelink_message_id,
 )
 
 NS_USER_AGENT= "Home Assistant Carelink"
@@ -247,6 +247,8 @@ class NightscoutUploader:
         result = list()
         for msg in raw:
             date, date_string=self.__getDataStringFromIso(msg["dateTime"], tz)
+            # Same message id as the Home Assistant alarm sensors.
+            notes = self.__getNote(carelink_message_id(msg.get("faultId")))
             if "additionalInfo" in msg and "sg" in msg["additionalInfo"] and int(msg["additionalInfo"]["sg"]) < 400:
                 result.append(dict(
                     timestamp=date,
@@ -255,7 +257,7 @@ class NightscoutUploader:
                     eventType="Note",
                     glucoseType="sensor",
                     glucose=float(msg["additionalInfo"]["sg"]),
-                    notes=self.__getNote(CARELINK_CODE_MAP.setdefault(int(msg['faultId']), "Unknown"))
+                    notes=notes
                     ))
             else:
                 result.append(dict(
@@ -263,7 +265,7 @@ class NightscoutUploader:
                     enteredBy=NS_USER_AGENT,
                     created_at=date_string,
                     eventType="Note",
-                    notes=self.__getNote(CARELINK_CODE_MAP.setdefault(int(msg['faultId']), "Unknown"))
+                    notes=notes
                     ))
         return result
 
