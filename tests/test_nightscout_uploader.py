@@ -328,12 +328,17 @@ def test_fallback_sgv_entry_uses_integer_glucose_and_nightscout_directions():
     for trend, direction in expected.items():
         built = uploader.build_fallback_sgv_entry(120, when, trend, timezone.utc)
         assert built["direction"] == direction
+        assert "delta" not in built
     assert uploader.build_fallback_sgv_entry(120, when, None, timezone.utc)["direction"] == "null"
     assert (
         uploader.build_fallback_sgv_entry(120, when, "sideways", timezone.utc)["direction"]
         == "null"
     )
-    assert uploader.build_fallback_sgv_entry(120, when, "UP", timezone.utc)["delta"] == "null"
+    unknown = uploader.build_fallback_sgv_entry(120, when, "UP", timezone.utc)
+    assert "delta" not in unknown
+    assert isinstance(unknown["sgv"], int)
+    assert isinstance(unknown["date"], int)
+    assert isinstance(unknown["noise"], int)
 
 
 def test_fallback_bolus_is_a_correction_without_carbs():
@@ -465,5 +470,184 @@ def test_send_fallback_reading_posts_iob_and_strips_stale_pump_fields():
             False,
         )
         assert [item["url"].rsplit("/", 1)[-1] for item in posts] == ["entries"]
+
+    asyncio.run(scenario())
+
+
+_NUMERIC_SGV_FIELDS = ("sgv", "date", "delta", "noise", "filtered", "unfiltered", "rssi")
+
+
+def _assert_numeric_sgv_fields(entry):
+    """Nightscout numeric fields are numbers, and delta is never a null string."""
+    encoded = json.dumps(entry)
+    assert '"delta": "null"' not in encoded
+    assert '"delta": null' not in encoded
+    for key in _NUMERIC_SGV_FIELDS:
+        if key not in entry:
+            continue
+        value = entry[key]
+        assert type(value) in (int, float), key
+        if isinstance(value, float):
+            assert value == value
+            assert value not in (float("inf"), float("-inf"))
+
+
+def test_fallback_sgv_omits_delta_when_it_cannot_be_calculated():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    when = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    unknown = (
+        None,
+        "null",
+        "NULL",
+        " null ",
+        "",
+        "   ",
+        "nope",
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+    )
+    for value in unknown:
+        entry = uploader.build_fallback_sgv_entry(142, when, "UP", timezone.utc, value)
+        assert "delta" not in entry, value
+        assert entry["direction"] == "SingleUp"
+        assert entry["sgv"] == 142
+        _assert_numeric_sgv_fields(entry)
+
+
+def test_fallback_sgv_delta_stays_a_number_when_it_can_be_calculated():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    when = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    cases = (
+        (4, 4.0),
+        (0, 0.0),
+        (-3, -3.0),
+        (2.5, 2.5),
+        ("4", 4.0),
+        ("  -2.5 ", -2.5),
+    )
+    for value, expected in cases:
+        entry = uploader.build_fallback_sgv_entry(142, when, "DOWN", timezone.utc, value)
+        assert entry["delta"] == expected
+        assert isinstance(entry["delta"], float)
+        assert entry["direction"] == "SingleDown"
+        _assert_numeric_sgv_fields(entry)
+        posted = json.loads(json.dumps(entry))
+        assert posted["delta"] == expected
+        assert isinstance(posted["delta"], (int, float))
+
+
+def _carelink_sg(sg, stamp):
+    return {
+        "sg": sg,
+        "timestamp": stamp,
+        "sensorState": "NO_ERROR_MESSAGE",
+    }
+
+
+def test_carelink_sgv_omits_delta_when_sg_is_zero_or_previous_is_missing():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    zone = timezone.utc
+    entries = uploader._NightscoutUploader__getSGSEntries(
+        [
+            _carelink_sg(150, "2026-06-01T12:10:00+00:00"),
+            _carelink_sg(0, "2026-06-01T12:05:00+00:00"),
+            _carelink_sg("140", "2026-06-01T12:00:00+00:00"),
+        ],
+        zone,
+    )
+
+    assert len(entries) == 3
+    # The first sample is compared with the last one. A numeric string cannot
+    # be subtracted, which is the same outcome as having no previous reading.
+    assert "delta" not in entries[0]
+    assert entries[0]["sgv"] == 150.0
+    assert isinstance(entries[0]["sgv"], float)
+    # sg == 0 cannot produce a delta. The key is omitted, not the string "null".
+    assert "delta" not in entries[1]
+    assert entries[1]["sgv"] == 0.0
+    assert entries[1]["direction"] == "null"
+    # The previous sample is 0, so this reading also omits delta.
+    assert "delta" not in entries[2]
+    assert entries[2]["sgv"] == 140.0
+    for entry in entries:
+        _assert_numeric_sgv_fields(entry)
+
+
+def test_carelink_sgv_keeps_a_numeric_delta_when_the_previous_reading_exists():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    entries = uploader._NightscoutUploader__getSGSEntries(
+        [
+            _carelink_sg(130, "2026-06-01T12:05:00+00:00"),
+            _carelink_sg(120, "2026-06-01T12:00:00+00:00"),
+        ],
+        timezone.utc,
+    )
+
+    assert entries[0]["delta"] == 10
+    assert isinstance(entries[0]["delta"], int)
+    assert entries[0]["direction"] == "SingleUp"
+    assert entries[1]["delta"] == -10
+    assert isinstance(entries[1]["delta"], int)
+    assert entries[1]["direction"] == "SingleDown"
+    for entry in entries:
+        _assert_numeric_sgv_fields(entry)
+
+    # One sample is compared with itself, so the existing delta is 0.
+    lone = uploader._NightscoutUploader__getSGSEntries(
+        [_carelink_sg(125, "2026-06-01T12:00:00+00:00")],
+        timezone.utc,
+    )
+    assert lone[0]["delta"] == 0
+    assert isinstance(lone[0]["delta"], int)
+    assert lone[0]["direction"] == "Flat"
+    _assert_numeric_sgv_fields(lone[0])
+
+
+def test_uploaded_entries_never_send_a_string_null_delta():
+    async def scenario():
+        uploader, posts = _recording_uploader()
+        when = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        unknown = uploader.build_fallback_sgv_entry(154, when, "UP", timezone.utc, None)
+        known = uploader.build_fallback_sgv_entry(160, when, "UP", timezone.utc, 6)
+        poisoned = dict(known)
+        poisoned["delta"] = "null"
+        poisoned["sgv"] = 161
+
+        assert await uploader.send_fallback_reading(unknown) == (True, True)
+        assert await uploader.send_fallback_reading(known) == (True, True)
+        assert await uploader.send_fallback_reading(poisoned) == (True, True)
+        assert poisoned["delta"] == "null"
+
+        await uploader.send_recent_data(
+            {
+                "sgs": [
+                    _carelink_sg(130, "2026-06-01T12:10:00+00:00"),
+                    _carelink_sg(120, "2026-06-01T12:05:00+00:00"),
+                    _carelink_sg(0, "2026-06-01T12:00:00+00:00"),
+                ]
+            },
+            timezone.utc,
+        )
+
+        entry_posts = [item["body"] for item in posts if item["url"].endswith("/entries")]
+        assert len(entry_posts) == 6
+        assert "delta" not in entry_posts[0]
+        assert entry_posts[1]["delta"] == 6.0
+        assert isinstance(entry_posts[1]["delta"], float)
+        assert "delta" not in entry_posts[2]
+        assert entry_posts[2]["sgv"] == 161
+        # 130 compared with sg 0: delta omitted. 120 compared with 130: numeric.
+        assert "delta" not in entry_posts[3]
+        assert entry_posts[3]["sgv"] == 130.0
+        assert entry_posts[4]["delta"] == -10
+        assert isinstance(entry_posts[4]["delta"], int)
+        assert "delta" not in entry_posts[5]
+        assert entry_posts[5]["sgv"] == 0.0
+        for body in entry_posts:
+            _assert_numeric_sgv_fields(body)
+            assert '"delta": "null"' not in json.dumps(body)
 
     asyncio.run(scenario())

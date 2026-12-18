@@ -237,7 +237,11 @@ class NightscoutUploader:
         url = f"{host}/api/v1/{data_type}"
         try:
             for entry in data:
-                response = await self.post_async(url, headers=self.__common_headers, data=json.dumps(entry))
+                response = await self.post_async(
+                    url,
+                    headers=self.__common_headers,
+                    data=json.dumps(self._record_for_upload(entry)),
+                )
                 if not response.status_code == 200:
                     raise ValueError("__set_data() session response is not OK " + str(response.status_code))
         except Exception as error:
@@ -351,8 +355,10 @@ class NightscoutUploader:
         return result
 
     def __ns_trend(self, present, past):
+        # A zero SG is not a usable previous or current reading. Direction
+        # stays the historical string sentinel. Delta is omitted by the caller.
         if present["sg"] == 0 or past["sg"] == 0:
-            return "null", "null"
+            return "null", None
         delta = present["sg"] - past["sg"]
         if delta == 0:
             trend = "Flat"
@@ -593,30 +599,71 @@ class NightscoutUploader:
         return _FALLBACK_DIRECTIONS.get(trend.strip().upper(), "null")
 
     def _sgv_delta(self, value):
-        """Nightscout SG ``delta``, or the string ``null`` when it is unknown."""
+        """Finite Nightscout SG delta, or None when the key must be omitted.
+
+        xDrip+ parses ``delta`` as a double. The string ``"null"`` makes the
+        whole entries download fail, so unknown values are left out of the
+        payload instead of being sent as that string.
+        """
         if isinstance(value, bool) or value is None:
-            return "null"
+            return None
+        if isinstance(value, str):
+            value = value.strip()
+            if not value or value.lower() == "null":
+                return None
         try:
             number = float(value)
         except (TypeError, ValueError):
-            return "null"
+            return None
         if number != number or number in (float("inf"), float("-inf")):
-            return "null"
+            return None
         return number
+
+    def _put_delta(self, entry, delta, *, as_float=False):
+        """Add a numeric ``delta``, or leave the key out when it is unknown.
+
+        CareLink subtraction results stay ints. Phone-fallback values are
+        finite floats, matching the previous numeric upload.
+        """
+        if as_float or isinstance(delta, bool) or not isinstance(delta, (int, float)):
+            number = self._sgv_delta(delta)
+        elif isinstance(delta, float) and (
+            delta != delta or delta in (float("inf"), float("-inf"))
+        ):
+            number = None
+        else:
+            number = delta
+        if number is None:
+            entry.pop("delta", None)
+        else:
+            entry["delta"] = number
+        return entry
+
+    def _record_for_upload(self, entry):
+        """Drop a non-numeric ``delta`` before the entry is posted.
+
+        Records without ``delta`` are returned unchanged. A record that
+        includes ``delta`` is copied first, so the caller's dict stays as
+        the builder made it.
+        """
+        if not isinstance(entry, dict) or "delta" not in entry:
+            return entry
+        record = dict(entry)
+        return self._put_delta(record, record.get("delta"))
 
     def build_fallback_sgv_entry(self, mgdl, when, trend, tz, delta=None):
         """Build one Nightscout SGV entry from a phone-fallback reading."""
         date, date_string = self._datetime_date_fields(when, tz)
-        return {
+        entry = {
             "device": NS_USER_AGENT,
             "direction": self._fallback_direction(trend),
-            "delta": self._sgv_delta(delta),
             "type": "sgv",
             "sgv": int(round(float(mgdl))),
             "date": date,
             "dateString": date_string,
             "noise": 1,
         }
+        return self._put_delta(entry, delta, as_float=True)
 
     def build_fallback_bolus_entry(self, insulin, when, tz):
         """Build a Correction Bolus for an active-insulin increase.
@@ -736,22 +783,27 @@ class NightscoutUploader:
 
     def __getSGSEntries(self, sgs, tz):
         result = list()
-        trend, delta="null", "null"
+        trend = "null"
         for count, sg in enumerate(sgs):
+            # Reset each reading. A failed calculation must not reuse the
+            # previous delta, and it must not fall back to the string "null".
+            delta = None
             try:
                 trend, delta = self.__ns_trend(sgs[count], sgs[count-1])
             except Exception:
                 pass
             date, date_string=self.__getDataStringFromIso(sg["timestamp"], tz)
-            result.append(dict(
+            entry = dict(
                 device=NS_USER_AGENT,
                 direction=trend,
-                delta=delta,
                 type='sgv',
                 sgv=float(sg["sg"]),
                 date=date,
                 dateString=date_string,
-                noise=1))
+                noise=1,
+            )
+            self._put_delta(entry, delta)
+            result.append(entry)
         return result
 
     async def __slice_recent_data_for_transmission(self, recent_data, tz):
