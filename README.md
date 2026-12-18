@@ -170,7 +170,9 @@ Active insulin (IOB) reported by the pump is uploaded natively in `/api/v1/devic
 
 Remaining insulin in the reservoir is uploaded in `pump.reservoir` (`reservoirRemainingUnits`). Nightscout's `pump` plugin shows the actual remaining reservoir units.
 
-Enable the Nightscout `iob` and `pump` plugins to display both values.
+Pump battery percentage is uploaded in `pump.battery.percent` when it is an integer from 1 to 100. `pumpBatteryLevelPercent` is used first. A pump value of `0` or a missing pump value falls back to `medicalDeviceBatteryLevelPercent`. Values of `-1`, `0`, missing, or non-numeric are omitted so a follower does not show `0%` or `-1%`. `pump.battery.status` and `pump.battery.voltage` are still uploaded. Nightscout's pump plugin and xDrip+'s Nightscout Follower read `pump.battery.percent`.
+
+Enable the Nightscout `iob` and `pump` plugins to display active insulin, reservoir units, and pump battery percentage.
 
 #### Uploaded data
 - DeviceStatus
