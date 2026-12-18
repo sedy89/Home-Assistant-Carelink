@@ -1,0 +1,651 @@
+"""Nightscout uploads follow the resolved CareLink or phone-fallback source."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import importlib.util
+import json
+import sys
+import types
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+
+def _module(name: str) -> types.ModuleType:
+    module = sys.modules.get(name)
+    if module is None:
+        module = types.ModuleType(name)
+        sys.modules[name] = module
+    module.__path__ = []
+    return module
+
+
+def _install_import_stubs() -> None:
+    """Import the integration package without a Home Assistant install."""
+    for name in ("httpx", "aiofiles"):
+        _module(name)
+
+    const = _module("homeassistant.const")
+    if not hasattr(const, "Platform"):
+
+        class Platform:
+            SENSOR = "sensor"
+            BINARY_SENSOR = "binary_sensor"
+
+        const.Platform = Platform
+
+    util_dt = _module("homeassistant.util.dt")
+    if not getattr(util_dt, "DEFAULT_TIME_ZONE", None):
+        util_dt.DEFAULT_TIME_ZONE = "UTC"
+
+    core = _module("homeassistant.core")
+    if not hasattr(core, "HomeAssistant"):
+        core.HomeAssistant = object
+
+    config_entries = _module("homeassistant.config_entries")
+    if not hasattr(config_entries, "ConfigEntry"):
+
+        class ConfigEntry:
+            pass
+
+        config_entries.ConfigEntry = ConfigEntry
+
+    coordinator = _module("homeassistant.helpers.update_coordinator")
+    if not hasattr(coordinator, "DataUpdateCoordinator"):
+
+        class DataUpdateCoordinator:
+            def __init__(self, hass, logger, *, name, update_interval=None, **kwargs):
+                self.hass = hass
+                self.logger = logger
+                self.name = name
+                self.update_interval = update_interval
+                self.data = None
+
+        class UpdateFailed(Exception):
+            pass
+
+        coordinator.DataUpdateCoordinator = DataUpdateCoordinator
+        coordinator.UpdateFailed = UpdateFailed
+
+
+def _load_integration():
+    package = sys.modules.get("custom_components.carelink")
+    if package is not None and hasattr(package, "CarelinkCoordinator"):
+        return package
+    _install_import_stubs()
+    init_path = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components"
+        / "carelink"
+        / "__init__.py"
+    )
+    if package is None:
+        package = types.ModuleType("custom_components.carelink")
+        package.__path__ = [str(init_path.parent)]
+        package.__package__ = "custom_components.carelink"
+        sys.modules["custom_components.carelink"] = package
+    package.__file__ = str(init_path)
+    package.__package__ = "custom_components.carelink"
+    spec = importlib.util.spec_from_file_location(
+        "custom_components.carelink",
+        init_path,
+        submodule_search_locations=list(package.__path__),
+    )
+    spec.loader.exec_module(package)
+    return package
+
+
+_install_import_stubs()
+_INTEGRATION = _load_integration()
+CarelinkCoordinator = _INTEGRATION.CarelinkCoordinator
+
+from custom_components.carelink.const import (  # noqa: E402
+    CLIENT,
+    CONF_FALLBACK_STALE_MINUTES,
+    CONF_PHONE_NOTIFICATION_ENTITY,
+    DATA_SOURCE_CARELINK,
+    DATA_SOURCE_PHONE_FALLBACK,
+    DOMAIN,
+    SENSOR_KEY_ACTIVE_INSULIN,
+    SENSOR_KEY_DATA_SOURCE,
+    SENSOR_KEY_LASTSG_MGDL,
+    SENSOR_KEY_LASTSG_TIMESTAMP,
+    UPLOADER,
+)
+from custom_components.carelink.nightscout_uploader import (  # noqa: E402
+    NightscoutUploader,
+)
+
+PHONE_ENTITY = "sensor.phone_last_notification"
+PACKAGE = "com.medtronic.diabetes.minimedmobile.eu"
+BOLUS_NOTE = "Estimated bolus from active insulin increase (phone fallback)"
+
+
+class _Response:
+    status_code = 200
+
+
+class _State:
+    def __init__(self, state, attributes):
+        self.state = state
+        self.attributes = attributes
+        self.last_updated = None
+
+
+class _States:
+    def __init__(self):
+        self._states = {}
+
+    def get(self, entity_id):
+        return self._states.get(entity_id)
+
+
+class _Client:
+    def __init__(self):
+        self.payload = None
+        self.login_error = None
+        self.fetch_error = None
+
+    async def login(self):
+        if self.login_error:
+            raise self.login_error
+
+    async def get_recent_data(self):
+        if self.fetch_error:
+            raise self.fetch_error
+        return self.payload
+
+
+class _Entry:
+    def __init__(self, data):
+        self.entry_id = "test-entry"
+        self.data = data
+        self.options = {}
+
+
+class Harness:
+    def __init__(self, *, fallback=True, post_error=None):
+        self.posts = []
+        self.sent_recent = []
+        self.post_error = post_error
+        self.client = _Client()
+        self.states = _States()
+        self.uploader = NightscoutUploader("https://nightscout.example", "secret")
+        real_send = self.uploader.send_recent_data
+
+        async def post_async(url, headers, data=None, params=None):
+            body = json.loads(data) if isinstance(data, str) else data
+            self.posts.append({"url": url, "body": body})
+            if self.post_error is not None:
+                raise self.post_error
+            return _Response()
+
+        async def send_recent_data(recent_data, tz):
+            self.sent_recent.append(copy.deepcopy(recent_data))
+            return await real_send(recent_data, tz)
+
+        self.uploader.post_async = post_async
+        self.uploader.send_recent_data = send_recent_data
+
+        data = {}
+        if fallback:
+            data = {
+                CONF_PHONE_NOTIFICATION_ENTITY: PHONE_ENTITY,
+                CONF_FALLBACK_STALE_MINUTES: 12,
+            }
+        entry = _Entry(data)
+
+        class _Config:
+            time_zone = "UTC"
+
+        class _Hass:
+            def __init__(self, states, client, uploader):
+                self.config = _Config()
+                self.states = states
+                self.data = {
+                    DOMAIN: {
+                        entry.entry_id: {
+                            CLIENT: client,
+                            UPLOADER: uploader,
+                        }
+                    }
+                }
+
+        hass = _Hass(self.states, self.client, self.uploader)
+        self.coordinator = CarelinkCoordinator(
+            hass, entry, update_interval=timedelta(seconds=60)
+        )
+
+    def set_phone(self, title, text, when):
+        self.states._states[PHONE_ENTITY] = _State(
+            text or title,
+            {
+                "package": PACKAGE,
+                "android.title": title,
+                "android.text": text,
+                "channel_id": "STATUS_CHANNEL_ID_1",
+                "is_ongoing": True,
+                "post_time": int(when.timestamp() * 1000),
+            },
+        )
+
+    async def update(self):
+        return await self.coordinator._async_update_data()
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000-00:00")
+
+
+def _carelink(mgdl, when, iob=1.0, **extra):
+    payload = {
+        "clientTimeZoneName": "UTC",
+        "lastConduitDateTime": _stamp(when),
+        "sgs": [
+            {
+                "sensorState": "NO_ERROR_MESSAGE",
+                "timestamp": _stamp(when),
+                "sg": mgdl,
+            }
+        ],
+        "activeInsulin": {"amount": iob, "datetime": _stamp(when)},
+        "lastSGTrend": "NONE",
+        "pumpBatteryLevelPercent": 80,
+        "reservoirRemainingUnits": 40,
+        "medicalDeviceInformation": {"modelNumber": "780G"},
+        "systemStatusMessage": "OK",
+        "pumpSuspended": False,
+        "markers": [
+            {
+                "type": "MEAL",
+                "timestamp": _stamp(when),
+                "version": 1,
+                "kind": "marker",
+                "index": 0,
+                "views": ["overview"],
+            }
+        ],
+    }
+    payload.update(extra)
+    return payload
+
+
+def _urls(harness, suffix):
+    return [item for item in harness.posts if item["url"].endswith(suffix)]
+
+
+def _fallback_entries(harness, sgv):
+    return [
+        item["body"]
+        for item in _urls(harness, "/entries")
+        if item["body"].get("sgv") == sgv and isinstance(item["body"].get("sgv"), int)
+    ]
+
+
+def _estimated_boluses(harness):
+    return [
+        item["body"]
+        for item in _urls(harness, "/treatments")
+        if item["body"].get("notes") == BOLUS_NOTE
+    ]
+
+
+def _assert_sgv(entry, sgv, when, direction):
+    assert entry["type"] == "sgv"
+    assert entry["sgv"] == sgv
+    assert isinstance(entry["sgv"], int)
+    assert entry["device"] == "Home Assistant Carelink"
+    assert entry["direction"] == direction
+    assert entry["date"] == int(when.timestamp() * 1000)
+    assert isinstance(entry["date"], int)
+    parsed = datetime.fromisoformat(entry["dateString"])
+    assert int(parsed.timestamp() * 1000) == int(when.timestamp() * 1000)
+    assert "pump" not in entry
+
+
+def test_carelink_upload_keeps_the_payload_from_before_parsing():
+    async def scenario():
+        now = _now()
+        when = now - timedelta(minutes=2)
+        harness = Harness(fallback=True)
+        harness.set_phone("↑ 200 mg/dL", "Active Insulin 9 U", now - timedelta(minutes=1))
+        inner = _carelink(121, when, iob=1.25)
+        harness.client.payload = {"patientData": inner}
+
+        data = await harness.update()
+
+        assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+        assert data[SENSOR_KEY_LASTSG_MGDL] == 121
+        assert data[SENSOR_KEY_ACTIVE_INSULIN] == 1.25
+        assert len(harness.sent_recent) == 1
+        uploaded = harness.sent_recent[0]
+        assert "patientData" not in uploaded
+        assert uploaded["markers"][0]["version"] == 1
+        assert "version" not in inner["markers"][0]
+        status = _urls(harness, "/devicestatus")
+        assert len(status) == 1
+        assert status[0]["body"]["device"] == "780G"
+        assert status[0]["body"]["pump"]["iob"] == {"bolusiob": 1.25}
+        assert status[0]["body"]["pump"]["reservoir"] == 40
+        assert status[0]["body"]["pump"]["battery"]["percent"] == 80
+        assert _estimated_boluses(harness) == []
+        assert _fallback_entries(harness, 200) == []
+
+    asyncio.run(scenario())
+
+
+def test_empty_or_failed_carelink_without_fallback_uploads_nothing():
+    async def empty_cases():
+        for payload in (None, {}):
+            harness = Harness(fallback=False)
+            harness.client.payload = payload
+            data = await harness.update()
+            assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+            assert SENSOR_KEY_LASTSG_MGDL not in data
+            assert harness.posts == []
+            assert harness.sent_recent == []
+
+    async def error_cases():
+        for attr in ("login_error", "fetch_error"):
+            harness = Harness(fallback=False)
+            setattr(harness.client, attr, RuntimeError("carelink unavailable"))
+            with pytest.raises(RuntimeError, match="carelink unavailable"):
+                await harness.update()
+            assert harness.posts == []
+            assert harness.sent_recent == []
+
+    asyncio.run(empty_cases())
+    asyncio.run(error_cases())
+
+
+def test_stale_carelink_without_fallback_still_uploads():
+    async def scenario():
+        harness = Harness(fallback=False)
+        harness.client.payload = _carelink(100, _now() - timedelta(minutes=30), iob=0.4)
+
+        data = await harness.update()
+
+        assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+        assert data[SENSOR_KEY_LASTSG_MGDL] == 100
+        assert len(harness.sent_recent) == 1
+        assert _urls(harness, "/devicestatus")
+
+    asyncio.run(scenario())
+
+
+def test_phone_fallback_uploads_sgv_and_skips_device_status():
+    async def scenario():
+        now = _now()
+        phone_at = now - timedelta(minutes=1)
+        cases = ("none", "empty", "login", "fetch", "stale")
+        for kind in cases:
+            harness = Harness(fallback=True)
+            harness.set_phone("↑ 154 mg/dL", "", phone_at)
+            if kind == "none":
+                harness.client.payload = None
+            elif kind == "empty":
+                harness.client.payload = {}
+            elif kind == "login":
+                harness.client.login_error = RuntimeError("carelink unavailable")
+            elif kind == "fetch":
+                harness.client.fetch_error = RuntimeError("carelink unavailable")
+            else:
+                harness.client.payload = _carelink(
+                    90, now - timedelta(minutes=30), iob=3
+                )
+
+            data = await harness.update()
+
+            assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK, kind
+            assert data[SENSOR_KEY_LASTSG_MGDL] == 154, kind
+            assert harness.sent_recent == [], kind
+            assert _urls(harness, "/devicestatus") == [], kind
+            entries = _fallback_entries(harness, 154)
+            assert len(entries) == 1, kind
+            _assert_sgv(entries[0], 154, phone_at, "SingleUp")
+            assert _estimated_boluses(harness) == [], kind
+
+    asyncio.run(scenario())
+
+
+def test_phone_fallback_deduplicates_the_same_timestamp():
+    async def scenario():
+        now = _now()
+        first = now - timedelta(minutes=2)
+        second = now - timedelta(minutes=1)
+        harness = Harness(fallback=True)
+        harness.client.payload = None
+        harness.set_phone("↓ 99 mg/dL", "", first)
+
+        await harness.update()
+        await harness.update()
+        assert len(_fallback_entries(harness, 99)) == 1
+        assert _urls(harness, "/devicestatus") == []
+
+        harness.set_phone("↑↑ 130 mg/dL", "", second)
+        await harness.update()
+
+        assert len(_fallback_entries(harness, 99)) == 1
+        entries = _fallback_entries(harness, 130)
+        assert len(entries) == 1
+        _assert_sgv(entries[0], 130, second, "DoubleUp")
+        assert _urls(harness, "/devicestatus") == []
+
+    asyncio.run(scenario())
+
+
+def test_phone_fallback_upload_failure_is_retried_without_breaking_sensors():
+    async def scenario():
+        now = _now()
+        carelink_at = now - timedelta(minutes=3)
+        phone_at = now - timedelta(minutes=1)
+        harness = Harness(fallback=True)
+        harness.client.payload = _carelink(110, carelink_at, iob=1.0)
+        first = await harness.update()
+        assert first[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+        assert harness.coordinator._last_iob == 1.0
+
+        harness.client.payload = None
+        harness.post_error = RuntimeError("nightscout unavailable")
+        harness.set_phone("↑ 180 mg/dL", "Active Insulin 2.35 U", phone_at)
+        failed = await harness.update()
+        assert failed[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+        assert failed[SENSOR_KEY_LASTSG_MGDL] == 180
+        assert harness.coordinator._last_iob == 1.0
+        carelink_ms = int(first[SENSOR_KEY_LASTSG_TIMESTAMP].timestamp() * 1000)
+        assert harness.coordinator._last_uploaded_sgv_ms == carelink_ms
+        assert _estimated_boluses(harness) == []
+        failed_attempts = len(_fallback_entries(harness, 180))
+        assert failed_attempts == 1
+
+        harness.post_error = None
+        recovered = await harness.update()
+        assert recovered[SENSOR_KEY_LASTSG_MGDL] == 180
+        assert len(_fallback_entries(harness, 180)) == failed_attempts + 1
+        boluses = _estimated_boluses(harness)
+        assert len(boluses) == 1
+        assert boluses[0]["insulin"] == 1.35
+        assert "carbs" not in boluses[0]
+        assert harness.coordinator._last_iob == 2.35
+
+    asyncio.run(scenario())
+
+
+def test_recovery_uploads_carelink_again_after_phone_fallback():
+    async def scenario():
+        now = _now()
+        phone_at = now - timedelta(minutes=2)
+        carelink_at = now - timedelta(minutes=1)
+        harness = Harness(fallback=True)
+        harness.client.payload = None
+        harness.set_phone("↑ 154 mg/dL", "Active Insulin 1.5 U", phone_at)
+
+        outage = await harness.update()
+        assert outage[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+        assert len(_fallback_entries(harness, 154)) == 1
+        assert _urls(harness, "/devicestatus") == []
+
+        fresh = _carelink(121, carelink_at, iob=0.4)
+        harness.client.payload = fresh
+        recovered = await harness.update()
+
+        assert recovered[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+        assert recovered[SENSOR_KEY_LASTSG_MGDL] == 121
+        assert recovered[SENSOR_KEY_ACTIVE_INSULIN] == 0.4
+        assert len(harness.sent_recent) == 1
+        assert harness.sent_recent[0]["markers"][0]["version"] == 1
+        assert "version" not in fresh["markers"][0]
+        assert len(_urls(harness, "/devicestatus")) == 1
+        assert len(_fallback_entries(harness, 154)) == 1
+        assert harness.coordinator._last_iob == 0.4
+
+    asyncio.run(scenario())
+
+
+def test_iob_increase_uploads_one_correction_bolus_without_carbs():
+    async def scenario():
+        now = _now()
+        carelink_at = now - timedelta(minutes=3)
+        phone_at = now - timedelta(minutes=1)
+        harness = Harness(fallback=True)
+        harness.client.payload = _carelink(110, carelink_at, iob=1.0)
+        await harness.update()
+
+        harness.client.payload = None
+        harness.set_phone("↑ 188 mg/dL", "Active Insulin 2.35 U", phone_at)
+        data = await harness.update()
+
+        assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+        assert data[SENSOR_KEY_ACTIVE_INSULIN] == 2.35
+        boluses = _estimated_boluses(harness)
+        assert len(boluses) == 1
+        bolus = boluses[0]
+        assert bolus["eventType"] == "Correction Bolus"
+        assert bolus["insulin"] == 1.35
+        assert bolus["enteredBy"] == "Home Assistant Carelink"
+        assert bolus["notes"] == BOLUS_NOTE
+        assert bolus["created_at"]
+        parsed = datetime.fromisoformat(bolus["created_at"])
+        assert int(parsed.timestamp() * 1000) == int(phone_at.timestamp() * 1000)
+        assert "carbs" not in bolus
+        assert all("carb" not in key.lower() for key in bolus)
+        assert _urls(harness, "/devicestatus")
+        assert len(_fallback_entries(harness, 188)) == 1
+
+        await harness.update()
+        assert len(_estimated_boluses(harness)) == 1
+        assert len(_fallback_entries(harness, 188)) == 1
+
+    asyncio.run(scenario())
+
+
+def test_iob_decrease_unchanged_and_noise_do_not_upload_a_bolus():
+    async def scenario():
+        now = _now()
+        harness = Harness(fallback=True)
+        harness.client.payload = _carelink(110, now - timedelta(minutes=5), iob=2.35)
+        await harness.update()
+        harness.client.payload = None
+
+        steps = (
+            (now - timedelta(minutes=4), 2.35, None),
+            (now - timedelta(minutes=3), 2.38, None),
+            (now - timedelta(minutes=2), 2.10, None),
+            (now - timedelta(minutes=1), 2.50, 0.40),
+        )
+        for when, iob, expected in steps:
+            harness.set_phone("↑ 140 mg/dL", f"Active Insulin {iob:.2f} U", when)
+            await harness.update()
+            boluses = _estimated_boluses(harness)
+            if expected is None:
+                assert boluses == []
+            else:
+                assert len(boluses) == 1
+                assert boluses[0]["insulin"] == expected
+                assert "carbs" not in boluses[0]
+            assert harness.coordinator._last_iob == iob
+
+        assert len(_fallback_entries(harness, 140)) == len(steps)
+
+    asyncio.run(scenario())
+
+
+def test_first_fallback_without_previous_iob_does_not_upload_a_bolus():
+    async def scenario():
+        now = _now()
+        harness = Harness(fallback=True)
+        harness.client.login_error = RuntimeError("carelink unavailable")
+        first_at = now - timedelta(minutes=2)
+        harness.set_phone("↑ 160 mg/dL", "Active Insulin 2.35 U", first_at)
+
+        data = await harness.update()
+
+        assert data[SENSOR_KEY_ACTIVE_INSULIN] == 2.35
+        assert len(_fallback_entries(harness, 160)) == 1
+        assert _estimated_boluses(harness) == []
+        assert harness.coordinator._last_iob == 2.35
+
+        second_at = now - timedelta(minutes=1)
+        harness.set_phone("↑ 170 mg/dL", "Active Insulin 3.00 U", second_at)
+        await harness.update()
+        boluses = _estimated_boluses(harness)
+        assert len(boluses) == 1
+        assert boluses[0]["insulin"] == 0.65
+        assert "carbs" not in boluses[0]
+
+    asyncio.run(scenario())
+
+
+def test_zero_active_insulin_from_carelink_is_a_real_baseline():
+    async def scenario():
+        now = _now()
+        harness = Harness(fallback=True)
+        harness.client.payload = _carelink(100, now - timedelta(minutes=2), iob=0)
+        await harness.update()
+        assert harness.coordinator._last_iob == 0.0
+
+        harness.client.payload = None
+        phone_at = now - timedelta(minutes=1)
+        harness.set_phone("↑ 150 mg/dL", "Active Insulin 0.25 U", phone_at)
+        await harness.update()
+
+        boluses = _estimated_boluses(harness)
+        assert len(boluses) == 1
+        assert boluses[0]["insulin"] == 0.25
+        assert "carbs" not in boluses[0]
+
+    asyncio.run(scenario())
+
+
+def test_carelink_baseline_survives_a_failed_upload_into_phone_fallback():
+    async def scenario():
+        now = _now()
+        harness = Harness(fallback=True)
+        harness.post_error = RuntimeError("nightscout unavailable")
+        harness.client.payload = _carelink(118, now - timedelta(minutes=2), iob=1.0)
+        data = await harness.update()
+
+        assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+        assert data[SENSOR_KEY_LASTSG_MGDL] == 118
+        assert harness.coordinator._last_iob == 1.0
+        assert harness.sent_recent
+
+        harness.post_error = None
+        harness.client.payload = None
+        phone_at = now - timedelta(minutes=1)
+        harness.set_phone("↑ 176 mg/dL", "Active Insulin 1.20 U", phone_at)
+        fallback = await harness.update()
+
+        assert fallback[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+        boluses = _estimated_boluses(harness)
+        assert len(boluses) == 1
+        assert boluses[0]["insulin"] == 0.2
+        assert "carbs" not in boluses[0]
+
+    asyncio.run(scenario())

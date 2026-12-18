@@ -1,10 +1,11 @@
 """Medtronic arelink integration."""
 from __future__ import annotations
 
+import copy
 import logging
 import re
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -95,6 +96,47 @@ from .const import (
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 
 _LOGGER = logging.getLogger(__name__)
+# Ignore active-insulin noise below a twentieth of a unit.
+_MIN_ESTIMATED_BOLUS_U = 0.05
+
+
+def _epoch_ms(moment: datetime) -> int:
+    """UTC epoch milliseconds for a datetime."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp() * 1000)
+
+
+def _non_negative_number(value):
+    """Return a finite number >= 0 rounded to 2 decimals, or None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().replace(",", ".")
+        if not text:
+            return None
+        value = text
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number < 0 or number in (float("inf"), float("-inf")):
+        return None
+    return round(number, 2)
+
+
+def _estimated_bolus(previous, current):
+    """Insulin to record when active insulin jumps during phone fallback.
+
+    ``previous is None`` means this process has not seen a reading yet, so a
+    restart must not invent a bolus for the whole current value.
+    """
+    if previous is None or current is None:
+        return None
+    delta = round(current - previous, 2)
+    if delta >= _MIN_ESTIMATED_BOLUS_U:
+        return delta
+    return None
 
 
 def convert_date_to_isodate(date):
@@ -168,6 +210,10 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self.timezone = hass.config.time_zone
         self.entry = entry
         self._recent_glucose: list[tuple] = []
+        self._pending_recent_data = None
+        self._pending_timezone = None
+        self._last_uploaded_sgv_ms = None
+        self._last_iob = None
 
         if UPLOADER in hass.data[DOMAIN][entry.entry_id]:
             self.uploader = hass.data[DOMAIN][entry.entry_id][UPLOADER]
@@ -269,14 +315,124 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if data is None:
             raise UpdateFailed("CareLink data is unavailable")
 
+        await self._async_publish_nightscout(data)
         self._log_source_change(data)
         self._remember_glucose(data)
         return data
+
+    def _nightscout_zone(self):
+        """Timezone used for fallback Nightscout timestamps."""
+        if self._pending_timezone is not None:
+            return self._pending_timezone
+        try:
+            return ZoneInfo(str(self.timezone or "UTC"))
+        except Exception:
+            return ZoneInfo("UTC")
+
+    def _remember_iob(self, data: dict) -> None:
+        """Keep the latest known active insulin, including decreases."""
+        iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
+        if iob is not None:
+            self._last_iob = iob
+
+    def _note_uploaded_sgv(self, stamp: datetime) -> None:
+        """Remember the newest SGV timestamp already sent to Nightscout."""
+        ts_ms = _epoch_ms(stamp)
+        if self._last_uploaded_sgv_ms is None or ts_ms > self._last_uploaded_sgv_ms:
+            self._last_uploaded_sgv_ms = ts_ms
+
+    async def _async_publish_nightscout(self, data: dict) -> None:
+        """Upload after the CareLink / phone-fallback choice.
+
+        A Nightscout error is logged and does not fail the sensor update.
+        """
+        if not isinstance(data, dict):
+            return
+        source = data.get(SENSOR_KEY_DATA_SOURCE)
+        try:
+            if source == DATA_SOURCE_PHONE_FALLBACK:
+                await self._async_publish_phone_fallback(data)
+            elif source == DATA_SOURCE_CARELINK:
+                await self._async_publish_carelink(data)
+        except Exception:
+            _LOGGER.warning("Nightscout upload failed", exc_info=True)
+
+    async def _async_publish_carelink(self, data: dict) -> None:
+        """Upload a non-empty CareLink payload the way it arrived."""
+        recent = self._pending_recent_data
+        if self.uploader and isinstance(recent, dict) and recent:
+            try:
+                await self.uploader.send_recent_data(recent, self._pending_timezone)
+            except Exception:
+                _LOGGER.warning("Nightscout upload failed", exc_info=True)
+            else:
+                stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
+                if isinstance(stamp, datetime):
+                    try:
+                        self._note_uploaded_sgv(stamp)
+                    except (OverflowError, OSError, ValueError):
+                        pass
+        self._remember_iob(data)
+
+    async def _async_publish_phone_fallback(self, data: dict) -> None:
+        """Upload the fallback glucose, and a bolus when insulin rises.
+
+        Device status is left untouched so the last CareLink battery and
+        reservoir stay in place for ``devicestatus.json?count=1`` readers.
+        The same glucose timestamp is sent once.
+        """
+        stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
+        glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
+        if not isinstance(stamp, datetime) or glucose is None:
+            return
+        try:
+            ts_ms = _epoch_ms(stamp)
+        except (OverflowError, OSError, ValueError):
+            return
+        if (
+            self._last_uploaded_sgv_ms is not None
+            and ts_ms <= self._last_uploaded_sgv_ms
+        ):
+            return
+
+        new_iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
+        if not self.uploader:
+            self._remember_iob(data)
+            return
+
+        zone = self._nightscout_zone()
+        bolus = _estimated_bolus(self._last_iob, new_iob)
+        try:
+            entry = self.uploader.build_fallback_sgv_entry(
+                glucose,
+                stamp,
+                data.get(SENSOR_KEY_LASTSG_TREND),
+                zone,
+                data.get(SENSOR_KEY_SG_DELTA),
+            )
+            treatment = None
+            if bolus is not None:
+                treatment = self.uploader.build_fallback_bolus_entry(
+                    bolus, stamp, zone
+                )
+            sgv_ok, treatment_ok = await self.uploader.send_fallback_reading(
+                entry, treatment
+            )
+        except Exception:
+            _LOGGER.warning("Nightscout phone fallback upload failed", exc_info=True)
+            return
+        if not sgv_ok or not treatment_ok:
+            _LOGGER.warning("Nightscout phone fallback upload failed")
+            return
+        self._last_uploaded_sgv_ms = ts_ms
+        self._remember_iob(data)
 
     async def _async_fetch_carelink_data(self):
 
         data = {}
         client_timezone = DEFAULT_TIME_ZONE
+        self._pending_recent_data = None
+        self._pending_timezone = None
 
         await self.client.login()
         recent_data = await self.client.get_recent_data()
@@ -285,6 +441,14 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             recent_data = dict()
         if recent_data and 'patientData' in recent_data:
             recent_data=recent_data['patientData']
+
+        # The parser mutates alarms and markers. Keep the payload Nightscout
+        # would have received before that parsing, and upload it only after
+        # resolve_update has chosen the source.
+        if isinstance(recent_data, dict):
+            upload_payload = copy.deepcopy(recent_data)
+        else:
+            upload_payload = None
 
         _LOGGER.debug("Before Data parsing %s", recent_data)
         try:
@@ -308,10 +472,6 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             timezone = ZoneInfo("Europe/London")
 
         _LOGGER.debug("Using timezone %s", DEFAULT_TIME_ZONE)
-
-        # nightscout uploader
-        if self.uploader:
-            await self.uploader.send_recent_data(recent_data, timezone)
 
         recent_data["lastConduitDateTime"] = recent_data.setdefault("lastConduitDateTime", "")
         recent_data["activeInsulin"] = recent_data.setdefault("activeInsulin", {})
@@ -575,6 +735,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
 
         _LOGGER.debug("_async_update_data: %s", data)
 
+        self._pending_recent_data = upload_payload
+        self._pending_timezone = timezone
         return data
 
 def get_sg(sgs: list, pos: int) -> dict:

@@ -12,6 +12,20 @@ from .const import (
 )
 
 NS_USER_AGENT= "Home Assistant Carelink"
+ESTIMATED_BOLUS_NOTE = (
+    "Estimated bolus from active insulin increase (phone fallback)"
+)
+# MiniMed status arrows use one mark per step. Nightscout direction names
+# follow that same count. No arrow is a flat reading.
+_FALLBACK_DIRECTIONS = {
+    "NONE": "Flat",
+    "UP": "SingleUp",
+    "UP_DOUBLE": "DoubleUp",
+    "UP_TRIPLE": "TripleUp",
+    "DOWN": "SingleDown",
+    "DOWN_DOUBLE": "DoubleDown",
+    "DOWN_TRIPLE": "TripleDown",
+}
 DEBUG = False
 
 _LOGGER = logging.getLogger(__name__)
@@ -559,6 +573,89 @@ class NightscoutUploader:
             record["pump"] = pump
         return [record]
 
+    def _datetime_date_fields(self, moment, tz):
+        """Epoch milliseconds and a zoned ISO string, matching SG entries.
+
+        Aware timestamps are converted into ``tz``. Naive timestamps are read
+        as already being in ``tz``, the same way CareLink's fake ``-00:00``
+        suffix is handled for treatment and SG uploads.
+        """
+        zone = tz or timezone.utc
+        if moment.tzinfo is None:
+            local = moment.replace(tzinfo=zone)
+        else:
+            local = moment.astimezone(zone)
+        return int(local.timestamp() * 1000), local.isoformat()
+
+    def _fallback_direction(self, trend):
+        if not isinstance(trend, str):
+            return "null"
+        return _FALLBACK_DIRECTIONS.get(trend.strip().upper(), "null")
+
+    def _sgv_delta(self, value):
+        """Nightscout SG ``delta``, or the string ``null`` when it is unknown."""
+        if isinstance(value, bool) or value is None:
+            return "null"
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return "null"
+        if number != number or number in (float("inf"), float("-inf")):
+            return "null"
+        return number
+
+    def build_fallback_sgv_entry(self, mgdl, when, trend, tz, delta=None):
+        """Build one Nightscout SGV entry from a phone-fallback reading."""
+        date, date_string = self._datetime_date_fields(when, tz)
+        return {
+            "device": NS_USER_AGENT,
+            "direction": self._fallback_direction(trend),
+            "delta": self._sgv_delta(delta),
+            "type": "sgv",
+            "sgv": int(round(float(mgdl))),
+            "date": date,
+            "dateString": date_string,
+            "noise": 1,
+        }
+
+    def build_fallback_bolus_entry(self, insulin, when, tz):
+        """Build a Correction Bolus for an active-insulin increase.
+
+        Carbohydrate fields are omitted. The insulin amount is the positive
+        difference in active insulin, not a carb ratio.
+        """
+        date, date_string = self._datetime_date_fields(when, tz)
+        return {
+            "device": NS_USER_AGENT,
+            "timestamp": date,
+            "enteredBy": NS_USER_AGENT,
+            "created_at": date_string,
+            "eventType": "Correction Bolus",
+            "insulin": round(float(insulin), 2),
+            "notes": ESTIMATED_BOLUS_NOTE,
+        }
+
+    async def send_fallback_reading(self, sgv_entry, treatment=None):
+        """Upload a phone-fallback SGV and an optional bolus.
+
+        Device status is not uploaded. Returns ``(sgv_ok, treatment_ok)``.
+        ``treatment_ok`` is True when there was nothing to send.
+        """
+        printdbg("send_fallback_reading()")
+        if not isinstance(sgv_entry, dict) or not sgv_entry:
+            return False, False
+        sgv_ok = await self.__set_data(
+            self.__nightscout_url, [sgv_entry], "entries"
+        )
+        if not treatment:
+            return sgv_ok, True
+        if not sgv_ok:
+            return False, False
+        treatment_ok = await self.__set_data(
+            self.__nightscout_url, [treatment], "treatments"
+        )
+        return sgv_ok, treatment_ok
+
     def __getSGSEntries(self, sgs, tz):
         result = list()
         trend, delta="null", "null"
@@ -630,6 +727,12 @@ class NightscoutUploader:
         self, recent_data, timezone
     ):
         printdbg("__send_recent_data()")
+        # An empty CareLink body still becomes a devicestatus record with no
+        # pump fields. Followers that read the latest status, including
+        # xDrip+, would then lose the last real battery and reservoir values.
+        if not isinstance(recent_data, dict) or len(recent_data) == 0:
+            printdbg("skipping empty CareLink payload")
+            return
         await self.__slice_recent_data_for_transmission(recent_data, timezone)
 
     async def __test_server_connection(self):
