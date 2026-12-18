@@ -1,6 +1,8 @@
 """Nightscout device status sends active insulin as pump.iob."""
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -278,3 +280,110 @@ def test_alarm_notes_use_the_same_message_ids_as_home_assistant():
     assert entries[4]["glucoseType"] == "sensor"
     assert "glucose" not in entries[0]
     assert 999 not in CARELINK_CODE_MAP
+
+
+class _Response:
+    status_code = 200
+
+
+def _recording_uploader():
+    posts = []
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+
+    async def post_async(url, headers, data=None, params=None):
+        posts.append({"url": url, "body": json.loads(data)})
+        return _Response()
+
+    uploader.post_async = post_async
+    return uploader, posts
+
+
+def test_fallback_sgv_entry_uses_integer_glucose_and_nightscout_directions():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    when = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    entry = uploader.build_fallback_sgv_entry(142, when, "UP", timezone.utc, 4)
+
+    assert entry["device"] == "Home Assistant Carelink"
+    assert entry["type"] == "sgv"
+    assert entry["sgv"] == 142
+    assert isinstance(entry["sgv"], int)
+    assert entry["direction"] == "SingleUp"
+    assert entry["date"] == int(when.timestamp() * 1000)
+    assert isinstance(entry["date"], int)
+    assert entry["dateString"] == when.isoformat()
+    assert datetime.fromisoformat(entry["dateString"]) == when
+    assert entry["delta"] == 4
+    assert entry["noise"] == 1
+
+    expected = {
+        "NONE": "Flat",
+        "UP": "SingleUp",
+        "UP_DOUBLE": "DoubleUp",
+        "UP_TRIPLE": "TripleUp",
+        "DOWN": "SingleDown",
+        "DOWN_DOUBLE": "DoubleDown",
+        "DOWN_TRIPLE": "TripleDown",
+        " up ": "SingleUp",
+    }
+    for trend, direction in expected.items():
+        built = uploader.build_fallback_sgv_entry(120, when, trend, timezone.utc)
+        assert built["direction"] == direction
+    assert uploader.build_fallback_sgv_entry(120, when, None, timezone.utc)["direction"] == "null"
+    assert (
+        uploader.build_fallback_sgv_entry(120, when, "sideways", timezone.utc)["direction"]
+        == "null"
+    )
+    assert uploader.build_fallback_sgv_entry(120, when, "UP", timezone.utc)["delta"] == "null"
+
+
+def test_fallback_bolus_is_a_correction_without_carbs():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    when = datetime(2026, 6, 1, 12, 4, tzinfo=timezone.utc)
+    entry = uploader.build_fallback_bolus_entry(1.35, when, timezone.utc)
+
+    assert entry["eventType"] == "Correction Bolus"
+    assert entry["insulin"] == 1.35
+    assert entry["enteredBy"] == "Home Assistant Carelink"
+    assert entry["device"] == "Home Assistant Carelink"
+    assert entry["created_at"] == when.isoformat()
+    assert entry["timestamp"] == int(when.timestamp() * 1000)
+    assert entry["notes"] == (
+        "Estimated bolus from active insulin increase (phone fallback)"
+    )
+    assert "carbs" not in entry
+    assert all("carb" not in key.lower() for key in entry)
+
+
+def test_empty_carelink_payload_is_not_uploaded_and_fallback_skips_device_status():
+    async def scenario():
+        uploader, posts = _recording_uploader()
+        await uploader.send_recent_data(None, timezone.utc)
+        await uploader.send_recent_data({}, timezone.utc)
+        assert posts == []
+
+        when = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        entry = uploader.build_fallback_sgv_entry(154, when, "UP", timezone.utc)
+        bolus = uploader.build_fallback_bolus_entry(1.35, when, timezone.utc)
+        assert await uploader.send_fallback_reading(entry, bolus) == (True, True)
+        assert [item["url"].rsplit("/", 1)[-1] for item in posts] == [
+            "entries",
+            "treatments",
+        ]
+        assert posts[0]["body"]["sgv"] == 154
+        assert isinstance(posts[0]["body"]["sgv"], int)
+        assert posts[1]["body"]["insulin"] == 1.35
+        assert "carbs" not in posts[1]["body"]
+
+        await uploader.send_recent_data(
+            {
+                "activeInsulin": {"amount": 1, "datetime": "2026-06-01T12:00:00Z"},
+                "reservoirRemainingUnits": 40,
+            },
+            timezone.utc,
+        )
+        assert any(item["url"].endswith("/devicestatus") for item in posts)
+        status = next(item["body"] for item in posts if item["url"].endswith("/devicestatus"))
+        assert status["pump"]["iob"] == {"bolusiob": 1.0}
+        assert status["pump"]["reservoir"] == 40
+
+    asyncio.run(scenario())

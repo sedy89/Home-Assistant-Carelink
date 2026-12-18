@@ -96,7 +96,7 @@ During setup the fallback step can be left blank. Later, open **Settings → Dev
 
 Only a MiniMed Mobile status notification (`com.medtronic.diabetes.minimedmobile` and a status channel, or the same status format) with a numeric glucose value is accepted. Values may be mg/dL or mmol/L. Trend arrows (`↑`, `↑↑`, `↑↑↑`, `↓`, `↓↓`, `↓↓↓`) and an active insulin amount (`U` or `IE`, with `.` or `,`) are used when they are present. Non-numeric states such as `---`, connecting, or updating are ignored. If the phone has no fresh numeric reading, CareLink's unavailable or stale result is left unchanged so existing stale-data and connection alarms still run.
 
-While the fallback is active, the connection sensors are reported on, because a fresh numeric phone reading shows that the phone is receiving pump and sensor data. If a high or low limit entity currently holds a number, glucose outside that limit sets **Active Notification** to a simulated high or low alert. The alert clears when glucose is back inside the configured limits.
+While the fallback is active, the connection sensors are reported on, because a fresh numeric phone reading shows that the phone is receiving pump and sensor data. If a high or low limit entity currently holds a number, glucose outside that limit sets **Active Notification** to a simulated high or low alert. The alert clears when glucose is back inside the configured limits. When Nightscout is configured, that glucose is uploaded as an SGV entry. Pump device status is not uploaded while the fallback is active, so the last CareLink battery and reservoir status stay in place.
 
 The sensor named **Data source** (`sensor.data_source`) reports `carelink` or `phone_fallback`. The same value is the `data_source` attribute on both glucose sensors. The examples below use generic entity ids. Substitute the ids Home Assistant assigned if they differ. The glucose sensors are usually `sensor.last_glucose_level_mmol` and `sensor.last_glucose_level_mg_dl`. `sensor.phone_last_notification` is the Android Companion sensor selected as the phone last notification entity.
 
@@ -173,6 +173,16 @@ Remaining insulin in the reservoir is uploaded in `pump.reservoir` (`reservoirRe
 Pump battery percentage is uploaded in `pump.battery.percent` when it is an integer from 1 to 100. `pumpBatteryLevelPercent` is used first. A pump value of `0` or a missing pump value falls back to `medicalDeviceBatteryLevelPercent`. Values of `-1`, `0`, missing, or non-numeric are omitted so a follower does not show `0%` or `-1%`. `pump.battery.status` and `pump.battery.voltage` are still uploaded. Nightscout's pump plugin and xDrip+'s Nightscout Follower read `pump.battery.percent`.
 
 Enable the Nightscout `iob` and `pump` plugins to display active insulin, reservoir units, and pump battery percentage.
+
+#### Phone fallback and empty CareLink responses
+
+Nightscout is updated after the integration chooses `carelink` or `phone_fallback`.
+
+When the source is `phone_fallback`, the current glucose is uploaded as an `sgv` entry (`type`, integer `sgv` in mg/dL, `date`, `dateString`, `direction`, and `device`). The same glucose timestamp is uploaded once, so the regular poll does not create a duplicate entry. Device status is not uploaded on this path. Followers that read the latest device status, including xDrip+ via `devicestatus.json?count=1`, keep the last CareLink battery and reservoir values.
+
+If active insulin is at least 0.05 U higher than the last known value, a `Correction Bolus` treatment is uploaded for that difference (`insulin` is the difference, `enteredBy` is `Home Assistant Carelink`). The treatment has no carbohydrate amount and no carb ratio. A decrease, an unchanged value, or a change below 0.05 U does not create a bolus. The first reading after a restart, when no previous active insulin is known, does not create one either. CareLink updates and phone readings both refresh the remembered active insulin, including when it falls, so the next outage compares against the latest value.
+
+A CareLink response of `null` or `{}` uploads nothing: no device status and no entries. A Nightscout error is logged and Home Assistant sensor updates continue. When CareLink returns a non-empty payload and stays the selected source, the existing device status, glucose, and treatment upload is unchanged.
 
 #### Uploaded data
 - DeviceStatus
