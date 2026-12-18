@@ -375,11 +375,12 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._remember_iob(data)
 
     async def _async_publish_phone_fallback(self, data: dict) -> None:
-        """Upload the fallback glucose, and a bolus when insulin rises.
+        """Upload the fallback glucose, live IOB, and a bolus when insulin rises.
 
-        Device status is left untouched so the last CareLink battery and
-        reservoir stay in place for ``devicestatus.json?count=1`` readers.
-        The same glucose timestamp is sent once.
+        Device status carries ``pump.iob.bolusiob`` from the phone notification
+        when active insulin is a number greater than or equal to zero.
+        Battery and reservoir are not included. A missing active insulin
+        uploads no device status. The same glucose timestamp is sent once.
         """
         stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
         glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
@@ -415,8 +416,15 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 treatment = self.uploader.build_fallback_bolus_entry(
                     bolus, stamp, zone
                 )
+            device_status = None
+            if new_iob is not None:
+                device_status = self.uploader.build_fallback_device_status(
+                    new_iob, stamp, zone
+                )
+                if device_status is None:
+                    raise ValueError("phone fallback active insulin was not uploadable")
             sgv_ok, treatment_ok = await self.uploader.send_fallback_reading(
-                entry, treatment
+                entry, treatment, device_status
             )
         except Exception:
             _LOGGER.warning("Nightscout phone fallback upload failed", exc_info=True)
