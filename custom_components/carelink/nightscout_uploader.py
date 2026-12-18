@@ -635,11 +635,80 @@ class NightscoutUploader:
             "notes": ESTIMATED_BOLUS_NOTE,
         }
 
-    async def send_fallback_reading(self, sgv_entry, treatment=None):
-        """Upload a phone-fallback SGV and an optional bolus.
+    def build_fallback_device_status(self, active_insulin, when, tz):
+        """Build a Nightscout devicestatus record for phone-fallback IOB.
 
-        Device status is not uploaded. Returns ``(sgv_ok, treatment_ok)``.
-        ``treatment_ok`` is True when there was nothing to send.
+        ``pump.iob.bolusiob`` is the live active insulin, including ``0``.
+        ``pump.iob.timestamp`` and ``created_at`` are that reading's time in
+        the same UTC form ``__getDeviceStatus()`` writes. Battery and
+        reservoir are omitted: a fallback notification does not report them,
+        and a previous CareLink value must not be sent as if it were new.
+        Returns None when active insulin is missing or not a finite number
+        greater than or equal to zero, so the caller does not post an empty
+        device status.
+        """
+        amount = self.__numeric(active_insulin, minimum=0)
+        if amount is None:
+            return None
+        created_at = self.__as_utc_iso(when, tz)
+        if not created_at:
+            return None
+        return {
+            "device": NS_USER_AGENT,
+            "created_at": created_at,
+            "pump": {
+                "iob": {
+                    "bolusiob": round(amount, 2),
+                    "timestamp": created_at,
+                }
+            },
+        }
+
+    def _fallback_device_status_for_upload(self, device_status):
+        """Return the fallback devicestatus to post.
+
+        ``None`` means the caller asked not to send one. A dict is reduced
+        to live IOB: battery, reservoir, and any other pump fields are left
+        out. An unusable dict returns ``False`` so the upload is retried
+        instead of posting an empty device status.
+        """
+        if device_status is None:
+            return None
+        if not isinstance(device_status, dict):
+            return False
+        pump = device_status.get("pump")
+        iob = pump.get("iob") if isinstance(pump, dict) else None
+        amount = None
+        if isinstance(iob, dict):
+            amount = self.__numeric(iob.get("bolusiob"), minimum=0)
+        created_at = device_status.get("created_at")
+        if amount is None or not isinstance(created_at, str) or not created_at.strip():
+            return False
+        timestamp = iob.get("timestamp") if isinstance(iob, dict) else None
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            timestamp = created_at
+        device = device_status.get("device")
+        if not isinstance(device, str) or not device.strip():
+            device = NS_USER_AGENT
+        return {
+            "device": device.strip(),
+            "created_at": created_at,
+            "pump": {
+                "iob": {
+                    "bolusiob": round(amount, 2),
+                    "timestamp": timestamp,
+                }
+            },
+        }
+
+    async def send_fallback_reading(self, sgv_entry, treatment=None, device_status=None):
+        """Upload a phone-fallback SGV, optional live IOB, and an optional bolus.
+
+        Device status is posted only when ``device_status`` is a record.
+        ``None`` uploads no device status. Returns ``(sgv_ok, treatment_ok)``.
+        ``treatment_ok`` is True when there was nothing further to send.
+        A failed or empty device-status upload is reported as not ok so the
+        coordinator retries this reading instead of marking it sent.
         """
         printdbg("send_fallback_reading()")
         if not isinstance(sgv_entry, dict) or not sgv_entry:
@@ -647,14 +716,23 @@ class NightscoutUploader:
         sgv_ok = await self.__set_data(
             self.__nightscout_url, [sgv_entry], "entries"
         )
-        if not treatment:
-            return sgv_ok, True
         if not sgv_ok:
             return False, False
+        record = self._fallback_device_status_for_upload(device_status)
+        if record is False:
+            return False, False
+        if record is not None:
+            status_ok = await self.__set_data(
+                self.__nightscout_url, [record], "devicestatus"
+            )
+            if not status_ok:
+                return False, False
+        if not treatment:
+            return True, True
         treatment_ok = await self.__set_data(
             self.__nightscout_url, [treatment], "treatments"
         )
-        return sgv_ok, treatment_ok
+        return True, treatment_ok
 
     def __getSGSEntries(self, sgs, tz):
         result = list()

@@ -296,6 +296,20 @@ def _estimated_boluses(harness):
     ]
 
 
+def _assert_fallback_iob(body, amount, when):
+    expected = when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    assert set(body.keys()) == {"device", "created_at", "pump"}
+    assert body["device"] == "Home Assistant Carelink"
+    assert body["created_at"] == expected
+    assert set(body["pump"].keys()) == {"iob"}
+    iob = body["pump"]["iob"]
+    assert set(iob.keys()) == {"bolusiob", "timestamp"}
+    assert iob["bolusiob"] == amount
+    assert iob["timestamp"] == expected
+    assert "battery" not in body["pump"]
+    assert "reservoir" not in body["pump"]
+
+
 def _assert_sgv(entry, sgv, when, direction):
     assert entry["type"] == "sgv"
     assert entry["sgv"] == sgv
@@ -489,7 +503,9 @@ def test_recovery_uploads_carelink_again_after_phone_fallback():
         outage = await harness.update()
         assert outage[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
         assert len(_fallback_entries(harness, 154)) == 1
-        assert _urls(harness, "/devicestatus") == []
+        fallback_status = _urls(harness, "/devicestatus")
+        assert len(fallback_status) == 1
+        _assert_fallback_iob(fallback_status[0]["body"], 1.5, phone_at)
 
         fresh = _carelink(121, carelink_at, iob=0.4)
         harness.client.payload = fresh
@@ -501,7 +517,11 @@ def test_recovery_uploads_carelink_again_after_phone_fallback():
         assert len(harness.sent_recent) == 1
         assert harness.sent_recent[0]["markers"][0]["version"] == 1
         assert "version" not in fresh["markers"][0]
-        assert len(_urls(harness, "/devicestatus")) == 1
+        statuses = _urls(harness, "/devicestatus")
+        assert len(statuses) == 2
+        assert statuses[-1]["body"]["device"] == "780G"
+        assert statuses[-1]["body"]["pump"]["iob"] == {"bolusiob": 0.4}
+        assert statuses[-1]["body"]["pump"]["reservoir"] == 40
         assert len(_fallback_entries(harness, 154)) == 1
         assert harness.coordinator._last_iob == 0.4
 
@@ -647,5 +667,78 @@ def test_carelink_baseline_survives_a_failed_upload_into_phone_fallback():
         assert len(boluses) == 1
         assert boluses[0]["insulin"] == 0.2
         assert "carbs" not in boluses[0]
+
+    asyncio.run(scenario())
+
+
+def test_phone_fallback_uploads_live_iob_without_battery_or_reservoir():
+    async def scenario():
+        samples = ((1.2, "1.20"), (0.0, "0.0"))
+        for amount, text in samples:
+            now = _now()
+            harness = Harness(fallback=True)
+            harness.client.payload = _carelink(
+                100, now - timedelta(minutes=4), iob=0.2
+            )
+            await harness.update()
+            assert len(_urls(harness, "/devicestatus")) == 1
+            assert _urls(harness, "/devicestatus")[0]["body"]["pump"]["reservoir"] == 40
+
+            harness.client.payload = None
+            phone_at = now - timedelta(minutes=1)
+            harness.set_phone(
+                "↑ 150 mg/dL",
+                f"Active Insulin {text} U",
+                phone_at,
+            )
+            data = await harness.update()
+
+            assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+            assert data[SENSOR_KEY_ACTIVE_INSULIN] == amount
+            statuses = _urls(harness, "/devicestatus")
+            assert len(statuses) == 2
+            _assert_fallback_iob(statuses[-1]["body"], amount, phone_at)
+            assert len(_fallback_entries(harness, 150)) == 1
+
+            await harness.update()
+            assert len(_urls(harness, "/devicestatus")) == 2
+            assert len(_fallback_entries(harness, 150)) == 1
+
+    asyncio.run(scenario())
+
+
+def test_phone_fallback_without_active_insulin_skips_device_status():
+    async def scenario():
+        now = _now()
+        phone_at = now - timedelta(minutes=1)
+        harness = Harness(fallback=True)
+        harness.client.payload = None
+        harness.set_phone("↑ 154 mg/dL", "", phone_at)
+
+        data = await harness.update()
+
+        assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+        assert data[SENSOR_KEY_ACTIVE_INSULIN] is None
+        assert len(_fallback_entries(harness, 154)) == 1
+        assert _urls(harness, "/devicestatus") == []
+        assert _estimated_boluses(harness) == []
+
+        await harness.update()
+        assert _urls(harness, "/devicestatus") == []
+        assert len(_fallback_entries(harness, 154)) == 1
+
+    asyncio.run(scenario())
+
+
+def test_carelink_null_and_empty_without_fallback_still_upload_nothing():
+    async def scenario():
+        for payload in (None, {}):
+            harness = Harness(fallback=False)
+            harness.client.payload = payload
+            data = await harness.update()
+            assert data[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+            assert harness.posts == []
+            assert _urls(harness, "/devicestatus") == []
+            assert _urls(harness, "/entries") == []
 
     asyncio.run(scenario())

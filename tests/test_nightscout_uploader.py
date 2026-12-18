@@ -387,3 +387,83 @@ def test_empty_carelink_payload_is_not_uploaded_and_fallback_skips_device_status
         assert status["pump"]["reservoir"] == 40
 
     asyncio.run(scenario())
+
+
+def test_fallback_device_status_matches_carelink_iob_format_without_pump_levels():
+    uploader = NightscoutUploader("https://nightscout.example", "secret")
+    when = datetime(2026, 6, 1, 12, 15, tzinfo=timezone.utc)
+    berlin = ZoneInfo("Europe/Berlin")
+
+    assert uploader.build_fallback_device_status(None, when, timezone.utc) is None
+    assert uploader.build_fallback_device_status(-0.1, when, timezone.utc) is None
+
+    for amount in (1.2, 0, 0.0, "1,20"):
+        record = uploader.build_fallback_device_status(amount, when, timezone.utc)
+        reference = uploader._NightscoutUploader__getDeviceStatus(
+            {"active_insulin": amount, "last_sg_timestamp": when.isoformat()},
+            timezone.utc,
+        )[0]
+        expected = 1.2 if isinstance(amount, str) else round(float(amount), 2)
+        assert record["device"] == "Home Assistant Carelink"
+        assert record["created_at"] == reference["created_at"]
+        assert record["created_at"] == "2026-06-01T12:15:00.000Z"
+        assert record["pump"]["iob"]["bolusiob"] == expected
+        assert record["pump"]["iob"]["bolusiob"] == reference["pump"]["iob"]["bolusiob"]
+        assert record["pump"]["iob"]["timestamp"] == record["created_at"]
+        assert set(record["pump"].keys()) == {"iob"}
+        assert "battery" not in record["pump"]
+        assert "reservoir" not in record["pump"]
+
+    local = datetime(2026, 6, 1, 14, 15)
+    zoned = uploader.build_fallback_device_status(0.5, local, berlin)
+    assert zoned["created_at"] == "2026-06-01T12:15:00.000Z"
+    assert zoned["pump"]["iob"]["timestamp"] == zoned["created_at"]
+    assert "battery" not in zoned["pump"]
+    assert "reservoir" not in zoned["pump"]
+
+
+def test_send_fallback_reading_posts_iob_and_strips_stale_pump_fields():
+    async def scenario():
+        uploader, posts = _recording_uploader()
+        when = datetime(2026, 6, 1, 12, 15, tzinfo=timezone.utc)
+        entry = uploader.build_fallback_sgv_entry(150, when, "UP", timezone.utc)
+        status = uploader.build_fallback_device_status(1.2, when, timezone.utc)
+        status["pump"]["battery"] = {"percent": 80}
+        status["pump"]["reservoir"] = 40
+        status["pump"]["status"] = {"status": "OK"}
+
+        assert await uploader.send_fallback_reading(entry, None, status) == (True, True)
+        assert [item["url"].rsplit("/", 1)[-1] for item in posts] == [
+            "entries",
+            "devicestatus",
+        ]
+        posted = posts[1]["body"]
+        assert posted["device"] == "Home Assistant Carelink"
+        assert posted["pump"]["iob"] == {
+            "bolusiob": 1.2,
+            "timestamp": "2026-06-01T12:15:00.000Z",
+        }
+        assert set(posted["pump"].keys()) == {"iob"}
+        assert "battery" not in posted
+        assert "reservoir" not in posted
+        assert status["pump"]["battery"]["percent"] == 80
+
+        posts.clear()
+        zero = uploader.build_fallback_device_status(0, when, timezone.utc)
+        assert await uploader.send_fallback_reading(entry, None, zero) == (True, True)
+        assert posts[1]["body"]["pump"]["iob"]["bolusiob"] == 0.0
+        assert "battery" not in posts[1]["body"]["pump"]
+        assert "reservoir" not in posts[1]["body"]["pump"]
+
+        posts.clear()
+        assert await uploader.send_fallback_reading(entry, None, None) == (True, True)
+        assert [item["url"].rsplit("/", 1)[-1] for item in posts] == ["entries"]
+
+        posts.clear()
+        assert await uploader.send_fallback_reading(entry, None, {"device": "x"}) == (
+            False,
+            False,
+        )
+        assert [item["url"].rsplit("/", 1)[-1] for item in posts] == ["entries"]
+
+    asyncio.run(scenario())
