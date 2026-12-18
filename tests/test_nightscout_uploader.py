@@ -161,6 +161,93 @@ def test_real_offset_and_zulu_timestamps_stay_utc():
     )
 
 
+def _battery(payload):
+    record = _status(payload)
+    return record.get("pump", {}).get("battery", {})
+
+
+def test_device_status_battery_percent_uses_pump_level_as_int():
+    for level in (100, 75, 1, "75"):
+        battery = _battery(
+            {
+                "pumpBatteryLevelPercent": level,
+                "medicalDeviceBatteryLevelPercent": 10,
+                "conduitBatteryStatus": "normal",
+                "conduitBatteryLevel": 90,
+            }
+        )
+        expected = int(level)
+        assert battery["percent"] == expected
+        assert isinstance(battery["percent"], int)
+        assert battery["status"] == "normal"
+        assert battery["voltage"] == 90
+        assert "uploaderBattery" not in battery
+
+
+def test_device_status_battery_percent_falls_back_when_pump_is_zero_or_missing():
+    zero = _battery(
+        {
+            "pumpBatteryLevelPercent": 0,
+            "medicalDeviceBatteryLevelPercent": 40,
+            "conduitBatteryStatus": "normal",
+            "conduitBatteryLevel": 90,
+        }
+    )
+    assert zero["percent"] == 40
+    assert isinstance(zero["percent"], int)
+    assert zero["status"] == "normal"
+    assert zero["voltage"] == 90
+
+    missing = _battery(
+        {
+            "medicalDeviceBatteryLevelPercent": 55,
+            "conduitBatteryStatus": "low",
+            "conduitBatteryLevel": 20,
+        }
+    )
+    assert missing["percent"] == 55
+    assert isinstance(missing["percent"], int)
+    assert missing["status"] == "low"
+    assert missing["voltage"] == 20
+
+    blank = _battery({"pumpBatteryLevelPercent": "  ", "medicalDeviceBatteryLevelPercent": 33})
+    assert blank["percent"] == 33
+    assert isinstance(blank["percent"], int)
+
+
+def test_device_status_omits_invalid_battery_percent():
+    cases = [
+        {"pumpBatteryLevelPercent": -1, "medicalDeviceBatteryLevelPercent": 80},
+        {"pumpBatteryLevelPercent": 0, "medicalDeviceBatteryLevelPercent": 0},
+        {"pumpBatteryLevelPercent": 0, "medicalDeviceBatteryLevelPercent": -1},
+        {"pumpBatteryLevelPercent": 0},
+        {"medicalDeviceBatteryLevelPercent": -1},
+        {"medicalDeviceBatteryLevelPercent": 0},
+        {},
+        {"pumpBatteryLevelPercent": None, "medicalDeviceBatteryLevelPercent": None},
+        {"pumpBatteryLevelPercent": "nope", "medicalDeviceBatteryLevelPercent": 80},
+        {"pumpBatteryLevelPercent": 0, "medicalDeviceBatteryLevelPercent": "bad"},
+        {"pumpBatteryLevelPercent": 101},
+        {"pumpBatteryLevelPercent": 75.5},
+        {"medicalDeviceBatteryLevelPercent": "bad"},
+    ]
+    for payload in cases:
+        battery = _battery(
+            {
+                **payload,
+                "conduitBatteryStatus": "normal",
+                "conduitBatteryLevel": 50,
+            }
+        )
+        assert "percent" not in battery
+        assert battery["status"] == "normal"
+        assert battery["voltage"] == 50
+        assert "uploaderBattery" not in battery
+
+    assert "battery" not in _status({}).get("pump", {})
+    assert "uploaderBattery" not in _status({"pumpBatteryLevelPercent": 80})
+
+
 def test_alarm_notes_use_the_same_message_ids_as_home_assistant():
     uploader = NightscoutUploader("https://nightscout.example", "secret")
     entries = uploader._NightscoutUploader__getMsgEntries(

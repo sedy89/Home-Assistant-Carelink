@@ -467,11 +467,57 @@ class NightscoutUploader:
                 return created_at
         return self.__format_utc(datetime.now(timezone.utc))
 
+    def __battery_percent_missing(self, rawdata, key):
+        """True when a CareLink battery percent was not reported."""
+        if key not in rawdata:
+            return True
+        value = rawdata.get(key)
+        if value is None:
+            return True
+        if isinstance(value, str) and not value.strip():
+            return True
+        return False
+
+    def __integer_percent(self, number):
+        """Return an int in 1..100, or None for any other number."""
+        if number is None:
+            return None
+        percent = round(number)
+        if abs(number - percent) > 1e-9:
+            return None
+        percent = int(percent)
+        if 1 <= percent <= 100:
+            return percent
+        return None
+
+    def __battery_percent(self, rawdata):
+        """Nightscout pump.battery.percent, or None when it must be omitted.
+
+        ``pumpBatteryLevelPercent`` is preferred. A value of 0 or a missing
+        pump value falls back to ``medicalDeviceBatteryLevelPercent``, the
+        same choice xDrip+'s CareLink Follower makes. Only an integer from
+        1 to 100 is returned. ``-1``, ``0``, missing, and non-numeric values
+        are omitted so a follower does not show a bogus percentage.
+        """
+        if self.__battery_percent_missing(rawdata, "pumpBatteryLevelPercent"):
+            chosen = rawdata.get("medicalDeviceBatteryLevelPercent")
+        else:
+            pump_number = self.__numeric(rawdata.get("pumpBatteryLevelPercent"))
+            if pump_number == 0:
+                chosen = rawdata.get("medicalDeviceBatteryLevelPercent")
+            elif pump_number is None:
+                return None
+            else:
+                chosen = rawdata.get("pumpBatteryLevelPercent")
+        return self.__integer_percent(self.__numeric(chosen))
+
     def __getDeviceStatus(self, rawdata, local_tz=None):
         """Build a Nightscout devicestatus record.
 
         Active insulin is sent as pump.iob. Reservoir is the remaining
         insulin units, and is omitted when CareLink did not provide it.
+        Pump battery percentage is pump.battery.percent when it is an
+        integer from 1 to 100, and is omitted otherwise.
         """
         if not isinstance(rawdata, dict):
             rawdata = {}
@@ -491,6 +537,9 @@ class NightscoutUploader:
         battery_level = self.__numeric(rawdata.get("conduitBatteryLevel"))
         if battery_level is not None:
             battery["voltage"] = battery_level
+        percent = self.__battery_percent(rawdata)
+        if percent is not None:
+            battery["percent"] = percent
         if battery:
             pump["battery"] = battery
 
