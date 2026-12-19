@@ -98,6 +98,12 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 _LOGGER = logging.getLogger(__name__)
 # Ignore active-insulin noise below a twentieth of a unit.
 _MIN_ESTIMATED_BOLUS_U = 0.05
+# Phone-fallback SGV uploads stay at least this far after the last Nightscout
+# SGV, whether that last point came from CareLink or from phone fallback.
+# Pump readings arrive on a 5-minute cycle; 4 minutes blocks notification
+# refreshes that would otherwise duplicate or overwrite a fresher CareLink
+# point without delaying a real later fallback reading.
+_FALLBACK_SGV_MIN_SPACING_MS = 240 * 1000
 
 
 def _epoch_ms(moment: datetime) -> int:
@@ -335,11 +341,56 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if iob is not None:
             self._last_iob = iob
 
-    def _note_uploaded_sgv(self, stamp: datetime) -> None:
-        """Remember the newest SGV timestamp already sent to Nightscout."""
-        ts_ms = _epoch_ms(stamp)
-        if self._last_uploaded_sgv_ms is None or ts_ms > self._last_uploaded_sgv_ms:
-            self._last_uploaded_sgv_ms = ts_ms
+    def _carelink_sg_epoch_ms(self, timestamp) -> int | None:
+        """UTC epoch milliseconds for a CareLink SG timestamp string."""
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            return None
+        try:
+            naive = convert_date_to_isodate(timestamp)
+        except (TypeError, ValueError):
+            return None
+        zone = self._pending_timezone
+        if zone is None:
+            zone = timezone.utc
+        try:
+            return _epoch_ms(naive.replace(tzinfo=zone))
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    def _note_carelink_uploaded_sgv(self, data: dict, recent) -> None:
+        """Track the newest CareLink SGV timestamp posted to Nightscout."""
+        newest = None
+        sgs = recent.get("sgs") if isinstance(recent, dict) else None
+        if isinstance(sgs, list):
+            for sg in sgs:
+                if not isinstance(sg, dict):
+                    continue
+                ts_ms = self._carelink_sg_epoch_ms(sg.get("timestamp"))
+                if ts_ms is None:
+                    continue
+                if newest is None or ts_ms > newest:
+                    newest = ts_ms
+        stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP) if isinstance(data, dict) else None
+        if isinstance(stamp, datetime):
+            try:
+                stamp_ms = _epoch_ms(stamp)
+            except (OverflowError, OSError, ValueError):
+                stamp_ms = None
+            if stamp_ms is not None and (newest is None or stamp_ms > newest):
+                newest = stamp_ms
+        if newest is None:
+            return
+        if self._last_uploaded_sgv_ms is None or newest > self._last_uploaded_sgv_ms:
+            self._last_uploaded_sgv_ms = newest
+
+    def _fallback_sgv_allowed(self, ts_ms: int) -> bool:
+        """Allow a phone-fallback SGV only after the 4-minute spacing."""
+        last = self._last_uploaded_sgv_ms
+        if last is None:
+            return True
+        if ts_ms <= last:
+            return False
+        return (ts_ms - last) >= _FALLBACK_SGV_MIN_SPACING_MS
 
     async def _async_publish_nightscout(self, data: dict) -> None:
         """Upload after the CareLink / phone-fallback choice.
@@ -366,12 +417,10 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             except Exception:
                 _LOGGER.warning("Nightscout upload failed", exc_info=True)
             else:
-                stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
-                if isinstance(stamp, datetime):
-                    try:
-                        self._note_uploaded_sgv(stamp)
-                    except (OverflowError, OSError, ValueError):
-                        pass
+                try:
+                    self._note_carelink_uploaded_sgv(data, recent)
+                except (OverflowError, OSError, ValueError):
+                    pass
         self._remember_iob(data)
 
     async def _async_publish_phone_fallback(self, data: dict) -> None:
@@ -380,7 +429,10 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         Device status carries ``pump.iob.bolusiob`` from the phone notification
         when active insulin is a number greater than or equal to zero.
         Battery and reservoir are not included. A missing active insulin
-        uploads no device status. The same glucose timestamp is sent once.
+        uploads no device status. A fallback SGV is posted only when its
+        timestamp is at least 240 seconds after the last uploaded SGV from
+        CareLink or phone fallback. Live IOB and an estimated bolus still
+        upload when they change during that cooldown.
         """
         stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
         glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
@@ -390,12 +442,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             ts_ms = _epoch_ms(stamp)
         except (OverflowError, OSError, ValueError):
             return
-        if (
-            self._last_uploaded_sgv_ms is not None
-            and ts_ms <= self._last_uploaded_sgv_ms
-        ):
-            return
 
+        upload_sgv = self._fallback_sgv_allowed(ts_ms)
         new_iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
         if not self.uploader:
             self._remember_iob(data)
@@ -403,21 +451,27 @@ class CarelinkCoordinator(DataUpdateCoordinator):
 
         zone = self._nightscout_zone()
         bolus = _estimated_bolus(self._last_iob, new_iob)
+        iob_changed = new_iob is not None and new_iob != self._last_iob
+        send_iob = new_iob is not None and (upload_sgv or iob_changed)
+        if not upload_sgv and not send_iob and bolus is None:
+            return
         try:
-            entry = self.uploader.build_fallback_sgv_entry(
-                glucose,
-                stamp,
-                data.get(SENSOR_KEY_LASTSG_TREND),
-                zone,
-                data.get(SENSOR_KEY_SG_DELTA),
-            )
+            entry = None
+            if upload_sgv:
+                entry = self.uploader.build_fallback_sgv_entry(
+                    glucose,
+                    stamp,
+                    data.get(SENSOR_KEY_LASTSG_TREND),
+                    zone,
+                    data.get(SENSOR_KEY_SG_DELTA),
+                )
             treatment = None
             if bolus is not None:
                 treatment = self.uploader.build_fallback_bolus_entry(
                     bolus, stamp, zone
                 )
             device_status = None
-            if new_iob is not None:
+            if send_iob:
                 device_status = self.uploader.build_fallback_device_status(
                     new_iob, stamp, zone
                 )
@@ -432,7 +486,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if not sgv_ok or not treatment_ok:
             _LOGGER.warning("Nightscout phone fallback upload failed")
             return
-        self._last_uploaded_sgv_ms = ts_ms
+        if upload_sgv:
+            self._last_uploaded_sgv_ms = ts_ms
         self._remember_iob(data)
 
     async def _async_fetch_carelink_data(self):

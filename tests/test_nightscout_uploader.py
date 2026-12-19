@@ -471,6 +471,22 @@ def test_send_fallback_reading_posts_iob_and_strips_stale_pump_fields():
         )
         assert [item["url"].rsplit("/", 1)[-1] for item in posts] == ["entries"]
 
+        posts.clear()
+        bolus = uploader.build_fallback_bolus_entry(0.4, when, timezone.utc)
+        status = uploader.build_fallback_device_status(1.4, when, timezone.utc)
+        assert await uploader.send_fallback_reading(None, bolus, status) == (True, True)
+        assert [item["url"].rsplit("/", 1)[-1] for item in posts] == [
+            "devicestatus",
+            "treatments",
+        ]
+        assert posts[0]["body"]["pump"]["iob"]["bolusiob"] == 1.4
+        assert posts[1]["body"]["insulin"] == 0.4
+        assert all(item["url"].endswith("/entries") is False for item in posts)
+
+        posts.clear()
+        assert await uploader.send_fallback_reading(None, None, None) == (True, True)
+        assert posts == []
+
     asyncio.run(scenario())
 
 

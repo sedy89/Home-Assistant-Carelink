@@ -752,19 +752,25 @@ class NightscoutUploader:
         """Upload a phone-fallback SGV, optional live IOB, and an optional bolus.
 
         Device status is posted only when ``device_status`` is a record.
-        ``None`` uploads no device status. Returns ``(sgv_ok, treatment_ok)``.
+        ``None`` uploads no device status. ``sgv_entry=None`` skips the SGV
+        entry so live IOB and an estimated bolus can still upload during the
+        fallback SGV cooldown. Returns ``(sgv_ok, treatment_ok)``.
+        ``sgv_ok`` is True when the SGV was skipped on purpose.
         ``treatment_ok`` is True when there was nothing further to send.
         A failed or empty device-status upload is reported as not ok so the
         coordinator retries this reading instead of marking it sent.
         """
         printdbg("send_fallback_reading()")
-        if not isinstance(sgv_entry, dict) or not sgv_entry:
+        if sgv_entry is None:
+            sgv_ok = True
+        elif not isinstance(sgv_entry, dict) or not sgv_entry:
             return False, False
-        sgv_ok = await self.__set_data(
-            self.__nightscout_url, [sgv_entry], "entries"
-        )
-        if not sgv_ok:
-            return False, False
+        else:
+            sgv_ok = await self.__set_data(
+                self.__nightscout_url, [sgv_entry], "entries"
+            )
+            if not sgv_ok:
+                return False, False
         record = self._fallback_device_status_for_upload(device_status)
         if record is False:
             return False, False
