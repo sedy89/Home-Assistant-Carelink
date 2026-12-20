@@ -939,8 +939,9 @@ def test_hybrid_one_stale_poll_does_not_switch_to_fallback():
         fallback=_hybrid(),
     )
 
-    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
-    assert result[SENSOR_KEY_LASTSG_MGDL] == 100
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+    assert result[SENSOR_KEY_RESERVOIR_LEVEL] == 40
 
 
 def test_hybrid_keeps_carelink_iob_when_phone_has_none():

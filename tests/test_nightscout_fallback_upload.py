@@ -1252,7 +1252,9 @@ def test_hybrid_hard_failure_and_stale_timeout_use_phone_fallback():
         stale.client.payload = _carelink(100, now - timedelta(minutes=30), iob=1.0)
         stale.set_phone("↑ 160 mg/dL", "Active Insulin 1.0 U", phone_at)
         first = await stale.update()
-        assert first[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+        assert first[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+        assert first[SENSOR_KEY_LASTSG_MGDL] == 160
+        assert stale.coordinator._fallback_started_at is None
         second = await stale.update()
         assert second[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
         assert stale.coordinator._fallback_started_at is not None

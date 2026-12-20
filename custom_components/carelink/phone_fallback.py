@@ -368,6 +368,24 @@ def resolve_update(
         and consecutive_stale_polls < STALE_CARELINK_POLLS_BEFORE_FALLBACK
     )
     if hold_stale_carelink:
+        # Keep live phone glucose during the first stale poll so hybrid mode
+        # does not jump back to the older CareLink value for one cycle.
+        if fallback.hybrid_enabled and carelink_data is not None:
+            hybrid = _maybe_hybrid_update(
+                carelink_data,
+                fallback=fallback,
+                phone_state=phone_state,
+                active_state=active_state,
+                high_limit=high_limit,
+                low_limit=low_limit,
+                previous_readings=previous_readings or [],
+                now=moment,
+                cached_reading=cached_reading,
+                previous_phone_mgdl=previous_phone_mgdl,
+                previous_phone_first_seen=previous_phone_first_seen,
+            )
+            if hybrid is not None:
+                return hybrid
         return _stamp_source(dict(carelink_data), DATA_SOURCE_CARELINK)
 
     if fallback.enabled:
