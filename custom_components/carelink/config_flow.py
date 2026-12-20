@@ -19,6 +19,7 @@ from .const import (
     CONF_FALLBACK_SIMULATE_ENTITY,
     CONF_FALLBACK_STALE_MINUTES,
     CONF_PHONE_ACTIVE_NOTIFICATIONS_ENTITY,
+    CONF_PHONE_HYBRID_MODE,
     CONF_PHONE_NOTIFICATION_ENTITY,
     DEFAULT_FALLBACK_STALE_MINUTES,
     DOMAIN,
@@ -81,6 +82,10 @@ def build_fallback_schema(current: FallbackSettings | None = None) -> vol.Schema
                 CONF_FALLBACK_SIMULATE_ENTITY,
                 default=current.simulate_entity,
             ): str,
+            vol.Optional(
+                CONF_PHONE_HYBRID_MODE,
+                default=current.phone_hybrid_mode,
+            ): bool,
         }
     )
 

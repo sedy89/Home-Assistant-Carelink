@@ -33,7 +33,8 @@
           "fallback_stale_minutes": "Считать глюкозу устаревшей через (минуты)",
           "fallback_high_limit_entity": "Сущность верхнего предела глюкозы (mg/dL)",
           "fallback_low_limit_entity": "Сущность нижнего предела глюкозы (mg/dL)",
-          "fallback_simulate_entity": "Сущность имитации недоступности CareLink"
+          "fallback_simulate_entity": "Сущность имитации недоступности CareLink",
+          "phone_hybrid_mode": "Живой гибридный режим (всегда сразу объединять более новые значения глюкозы/IOB с телефона с CareLink)"
         }
       }
     }
@@ -49,7 +50,8 @@
           "fallback_stale_minutes": "Считать глюкозу устаревшей через (минуты)",
           "fallback_high_limit_entity": "Сущность верхнего предела глюкозы (mg/dL)",
           "fallback_low_limit_entity": "Сущность нижнего предела глюкозы (mg/dL)",
-          "fallback_simulate_entity": "Сущность имитации недоступности CareLink"
+          "fallback_simulate_entity": "Сущность имитации недоступности CareLink",
+          "phone_hybrid_mode": "Живой гибридный режим (всегда сразу объединять более новые значения глюкозы/IOB с телефона с CareLink)"
         }
       }
     }

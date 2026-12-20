@@ -27,12 +27,14 @@ CONF_FALLBACK_STALE_MINUTES = "fallback_stale_minutes"
 CONF_FALLBACK_HIGH_LIMIT_ENTITY = "fallback_high_limit_entity"
 CONF_FALLBACK_LOW_LIMIT_ENTITY = "fallback_low_limit_entity"
 CONF_FALLBACK_SIMULATE_ENTITY = "fallback_simulate_entity"
+CONF_PHONE_HYBRID_MODE = "phone_hybrid_mode"
 DEFAULT_FALLBACK_STALE_MINUTES = 12
 MIN_FALLBACK_STALE_MINUTES = 5
 MAX_FALLBACK_STALE_MINUTES = 60
 
 DATA_SOURCE_CARELINK = "carelink"
 DATA_SOURCE_PHONE_FALLBACK = "phone_fallback"
+DATA_SOURCE_PHONE_HYBRID = "phone_hybrid"
 
 SENSOR_KEY_LASTSG_MMOL = "last_sg_mmol"
 SENSOR_KEY_LASTSG_MGDL = "last_sg_mgdl"

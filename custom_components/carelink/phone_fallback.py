@@ -22,9 +22,11 @@ from .const import (
     CONF_FALLBACK_SIMULATE_ENTITY,
     CONF_FALLBACK_STALE_MINUTES,
     CONF_PHONE_ACTIVE_NOTIFICATIONS_ENTITY,
+    CONF_PHONE_HYBRID_MODE,
     CONF_PHONE_NOTIFICATION_ENTITY,
     DATA_SOURCE_CARELINK,
     DATA_SOURCE_PHONE_FALLBACK,
+    DATA_SOURCE_PHONE_HYBRID,
     DEFAULT_FALLBACK_STALE_MINUTES,
     DEVICE_PUMP_MODEL,
     DEVICE_PUMP_NAME,
@@ -56,6 +58,9 @@ PHONE_GLUCOSE_CYCLE_SECONDS = 270
 GLUCOSE_DELTA_DUPLICATE_MAX_AGE = timedelta(minutes=3)
 # Stale CareLink must persist across this many polls before phone fallback.
 STALE_CARELINK_POLLS_BEFORE_FALLBACK = 2
+# Same-glucose hybrid merge waits until CareLink lastSG is at least this old,
+# so an IOB-only phone re-post cannot replace a still-current CareLink reading.
+HYBRID_SAME_GLUCOSE_MIN_CARELINK_AGE = timedelta(minutes=7)
 
 SIMULATED_HIGH_ALERT = "Simulated high glucose alert"
 SIMULATED_LOW_ALERT = "Simulated low glucose alert"
@@ -69,6 +74,7 @@ FALLBACK_OPTION_KEYS = (
     CONF_FALLBACK_HIGH_LIMIT_ENTITY,
     CONF_FALLBACK_LOW_LIMIT_ENTITY,
     CONF_FALLBACK_SIMULATE_ENTITY,
+    CONF_PHONE_HYBRID_MODE,
 )
 
 _CONNECTION_KEYS = (
@@ -120,11 +126,17 @@ class FallbackSettings:
     high_limit_entity: str = ""
     low_limit_entity: str = ""
     simulate_entity: str = ""
+    phone_hybrid_mode: bool = False
 
     @property
     def enabled(self) -> bool:
         """Fallback runs only when a phone notification entity is configured."""
         return bool(self.phone_notification_entity)
+
+    @property
+    def hybrid_enabled(self) -> bool:
+        """Live hybrid merge runs only with a phone entity and the toggle on."""
+        return self.enabled and bool(self.phone_hybrid_mode)
 
 
 @dataclass(frozen=True)
@@ -159,6 +171,7 @@ def clean_fallback_options(raw: dict | None) -> dict[str, Any]:
         CONF_FALLBACK_HIGH_LIMIT_ENTITY: text(CONF_FALLBACK_HIGH_LIMIT_ENTITY),
         CONF_FALLBACK_LOW_LIMIT_ENTITY: text(CONF_FALLBACK_LOW_LIMIT_ENTITY),
         CONF_FALLBACK_SIMULATE_ENTITY: text(CONF_FALLBACK_SIMULATE_ENTITY),
+        CONF_PHONE_HYBRID_MODE: _coerce_bool(raw.get(CONF_PHONE_HYBRID_MODE, False)),
     }
 
 
@@ -184,6 +197,7 @@ def fallback_settings(
         high_limit_entity=cleaned[CONF_FALLBACK_HIGH_LIMIT_ENTITY],
         low_limit_entity=cleaned[CONF_FALLBACK_LOW_LIMIT_ENTITY],
         simulate_entity=cleaned[CONF_FALLBACK_SIMULATE_ENTITY],
+        phone_hybrid_mode=cleaned[CONF_PHONE_HYBRID_MODE],
     )
 
 
@@ -324,6 +338,21 @@ def resolve_update(
         status = _carelink_status(carelink_data, fallback.stale_minutes, moment)
     carelink_ok = status == "ok"
     if carelink_ok:
+        hybrid = _maybe_hybrid_update(
+            carelink_data,
+            fallback=fallback,
+            phone_state=phone_state,
+            active_state=active_state,
+            high_limit=high_limit,
+            low_limit=low_limit,
+            previous_readings=previous_readings or [],
+            now=moment,
+            cached_reading=cached_reading,
+            previous_phone_mgdl=previous_phone_mgdl,
+            previous_phone_first_seen=previous_phone_first_seen,
+        )
+        if hybrid is not None:
+            return hybrid
         return _stamp_source(dict(carelink_data), DATA_SOURCE_CARELINK)
 
     hard_failure = (
@@ -371,6 +400,17 @@ def resolve_update(
     if carelink_failed or carelink_data is None:
         return None
     return _stamp_source(dict(carelink_data), DATA_SOURCE_CARELINK)
+
+
+def _coerce_bool(value: Any) -> bool:
+    """Return True only for explicit on values. Missing stays False."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "on", "yes", "1"}
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    return False
 
 
 def _coerce_minutes(value: Any) -> int:
@@ -453,9 +493,128 @@ def _apply_phone_reading(
         data[SENSOR_KEY_ACTIVE_INSULIN_ATTRS] = {"last_update": reading.timestamp}
     for key in _CONNECTION_KEYS:
         data[key] = True
-    _apply_limit_notification(data, reading, high_limit, low_limit)
+    _apply_limit_notification(
+        data, reading, high_limit, low_limit, DATA_SOURCE_PHONE_FALLBACK
+    )
     _ensure_device_fields(data, previous_data)
     return _stamp_source(data, DATA_SOURCE_PHONE_FALLBACK)
+
+
+def _maybe_hybrid_update(
+    carelink_data: dict,
+    *,
+    fallback: FallbackSettings,
+    phone_state: Any,
+    active_state: Any,
+    high_limit: float | None,
+    low_limit: float | None,
+    previous_readings: list[tuple[datetime, float]],
+    now: datetime,
+    cached_reading: PhoneReading | None,
+    previous_phone_mgdl: int | float | None,
+    previous_phone_first_seen: datetime | None,
+) -> dict | None:
+    """Overlay a genuinely newer phone reading onto fresh CareLink data."""
+    if not fallback.hybrid_enabled:
+        return None
+    reading = read_phone_reading(
+        phone_state,
+        active_state,
+        fallback.stale_minutes,
+        now,
+        cached=cached_reading,
+    )
+    if reading is None or not phone_reading_is_newer_than_carelink(
+        reading, carelink_data, now
+    ):
+        return None
+    return _apply_hybrid_reading(
+        carelink_data,
+        reading,
+        previous_readings=previous_readings,
+        high_limit=high_limit,
+        low_limit=low_limit,
+        previous_phone_mgdl=previous_phone_mgdl,
+        previous_phone_first_seen=previous_phone_first_seen,
+    )
+
+
+def phone_reading_is_newer_than_carelink(
+    reading: PhoneReading, carelink_data: dict, now: datetime
+) -> bool:
+    """True when the phone has a genuinely newer glucose than CareLink lastSG.
+
+    Rule 1: a different glucose with a later phone timestamp.
+    Rule 2: the same glucose after CareLink missed a 5-minute cycle
+    (lastSG at least 7 minutes old and the phone timestamp at least 270 s
+    newer). An IOB-only re-post while CareLink lastSG is younger than 7
+    minutes is not treated as newer.
+    """
+    carelink_ts = carelink_data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
+    carelink_sg = _carelink_glucose_mgdl(carelink_data.get(SENSOR_KEY_LASTSG_MGDL))
+    if not isinstance(carelink_ts, datetime) or carelink_sg is None:
+        return False
+    if not isinstance(reading.timestamp, datetime):
+        return False
+    phone_ts = _as_utc(reading.timestamp)
+    carelink_time = _as_utc(carelink_ts)
+    if phone_ts <= carelink_time:
+        return False
+    if int(reading.mgdl) != carelink_sg:
+        return True
+    carelink_age = _as_utc(now) - carelink_time
+    if carelink_age < HYBRID_SAME_GLUCOSE_MIN_CARELINK_AGE:
+        return False
+    return (phone_ts - carelink_time) >= timedelta(seconds=PHONE_GLUCOSE_CYCLE_SECONDS)
+
+
+def _carelink_glucose_mgdl(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:
+        return None
+    return int(round(number))
+
+
+def _apply_hybrid_reading(
+    carelink_data: dict,
+    reading: PhoneReading,
+    *,
+    previous_readings: list[tuple[datetime, float]],
+    high_limit: float | None,
+    low_limit: float | None,
+    previous_phone_mgdl: int | float | None = None,
+    previous_phone_first_seen: datetime | None = None,
+) -> dict:
+    """Copy CareLink fields and overlay live phone glucose, trend, and IOB."""
+    data = dict(carelink_data)
+    data[SENSOR_KEY_LASTSG_MGDL] = reading.mgdl
+    data[SENSOR_KEY_LASTSG_MMOL] = reading.mmol
+    data[SENSOR_KEY_LASTSG_TREND] = reading.trend
+    data[SENSOR_KEY_LASTSG_TIMESTAMP] = reading.timestamp
+    delta_timestamp = reading.timestamp
+    if is_iob_glucose_repost(
+        reading.mgdl,
+        reading.timestamp,
+        previous_phone_mgdl,
+        previous_phone_first_seen,
+    ):
+        delta_timestamp = previous_phone_first_seen
+    data[SENSOR_KEY_SG_DELTA] = _glucose_delta(
+        reading.mgdl, delta_timestamp, previous_readings
+    )
+    if reading.active_insulin is not None:
+        data[SENSOR_KEY_ACTIVE_INSULIN] = reading.active_insulin
+        data[SENSOR_KEY_ACTIVE_INSULIN_ATTRS] = {"last_update": reading.timestamp}
+    if high_limit is not None or low_limit is not None:
+        _apply_limit_notification(
+            data, reading, high_limit, low_limit, DATA_SOURCE_PHONE_HYBRID
+        )
+    return _stamp_source(data, DATA_SOURCE_PHONE_HYBRID)
 
 
 def _apply_limit_notification(
@@ -463,6 +622,7 @@ def _apply_limit_notification(
     reading: PhoneReading,
     high_limit: float | None,
     low_limit: float | None,
+    source: str = DATA_SOURCE_PHONE_FALLBACK,
 ) -> None:
     """Set or clear a simulated high/low alert from the configured limits."""
     glucose = float(reading.mgdl)
@@ -483,7 +643,7 @@ def _apply_limit_notification(
     data[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] = {
         "message": message,
         "messageId": message_id,
-        "source": DATA_SOURCE_PHONE_FALLBACK,
+        "source": source,
         "glucose_mgdl": reading.mgdl,
         "limit_mgdl": limit,
     }

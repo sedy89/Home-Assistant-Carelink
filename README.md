@@ -83,6 +83,8 @@ When Medtronic CareLink is unavailable, or its glucose timestamp is older than a
 
 The fallback is off until a phone notification entity is set. Config entries created before this option existed keep working with no changes.
 
+**Live hybrid mode** (`phone_hybrid_mode`) is optional and off by default. When it is on and a phone notification entity is configured, every poll reads the phone as well as CareLink. If CareLink is still inside the stale window and the phone has a genuinely newer reading, live glucose, trend, timestamp, delta, and active insulin come from the phone immediately. Battery, reservoir, sensor duration, basal, pump status, history, and real boluses stay on CareLink. Full `phone_fallback` is still reserved for a CareLink fetch failure or a stale timeout after two consecutive stale polls, so a delayed CareLink batch does not flip the outage source every few minutes.
+
 During setup the fallback step can be left blank. Later, open **Settings → Devices & services → Carelink → Configure** and set:
 
 | Option | Purpose |
@@ -93,12 +95,13 @@ During setup the fallback step can be left blank. Later, open **Settings → Dev
 | High glucose limit entity (mg/dL) | Optional `sensor` or `input_number` holding the active high limit in mg/dL. |
 | Low glucose limit entity (mg/dL) | Optional `sensor` or `input_number` holding the active low limit in mg/dL. |
 | Simulate CareLink outage entity | Optional `input_boolean`. While it is `on`, CareLink is treated as unavailable so the fallback path can be tested. |
+| Live hybrid mode | Optional boolean, default off. When a phone notification entity is set, merge a genuinely newer phone glucose and IOB onto CareLink without waiting for the stale timeout. |
 
 Only a MiniMed Mobile status notification (`com.medtronic.diabetes.minimedmobile` and a status channel, or the same status format) with a numeric glucose value is accepted. Values may be mg/dL or mmol/L. Trend arrows (`↑`, `↑↑`, `↑↑↑`, `↓`, `↓↓`, `↓↓↓`) and an active insulin amount (`U` or `IE`, with `.` or `,`) are used when they are present. Non-numeric states such as `---`, connecting, or updating are ignored. If the phone has no fresh numeric reading, CareLink's unavailable or stale result is left unchanged so existing stale-data and connection alarms still run.
 
 While the fallback is active, the connection sensors are reported on, because a fresh numeric phone reading shows that the phone is receiving pump and sensor data. If a high or low limit entity currently holds a number, glucose outside that limit sets **Active Notification** to a simulated high or low alert. The alert clears when glucose is back inside the configured limits. When Nightscout is configured, that glucose is uploaded as an SGV entry. Fallback device status includes live active insulin and, when CareLink reported them within the last 60 minutes, the last pump battery and reservoir values.
 
-The sensor named **Data source** (`sensor.data_source`) reports `carelink` or `phone_fallback`. The same value is the `data_source` attribute on both glucose sensors. The examples below use generic entity ids. Substitute the ids Home Assistant assigned if they differ. The glucose sensors are usually `sensor.last_glucose_level_mmol` and `sensor.last_glucose_level_mg_dl`. `sensor.phone_last_notification` is the Android Companion sensor selected as the phone last notification entity.
+The sensor named **Data source** (`sensor.data_source`) reports `carelink`, `phone_hybrid`, or `phone_fallback`. The same value is the `data_source` attribute on both glucose sensors. The examples below use generic entity ids. Substitute the ids Home Assistant assigned if they differ. The glucose sensors are usually `sensor.last_glucose_level_mmol` and `sensor.last_glucose_level_mg_dl`. `sensor.phone_last_notification` is the Android Companion sensor selected as the phone last notification entity.
 
 #### Dashboard
 
@@ -176,7 +179,9 @@ Enable the Nightscout `iob` and `pump` plugins to display active insulin, reserv
 
 #### Phone fallback and empty CareLink responses
 
-Nightscout is updated after the integration chooses `carelink` or `phone_fallback`.
+Nightscout is updated after the integration chooses `carelink`, `phone_hybrid`, or `phone_fallback`.
+
+When the source is `phone_hybrid`, CareLink's normal Nightscout sync still runs for real boluses, CareLink SGVs, battery, reservoir, and history. The phone's live SGV is then uploaded with the same spacing rules as phone fallback: after a CareLink point at `14:35:00`, a phone reading at `14:40:10` is 310 seconds later and uploads immediately. Hybrid device status carries CareLink battery and reservoir plus the phone's live `pump.iob.bolusiob`. Estimated `Correction Bolus` treatments are not created in hybrid mode, because CareLink is still online and delivers the real boluses. Hybrid mode does not start the 15-minute phone-fallback bolus timer.
 
 When the source is `phone_fallback`, the current glucose is uploaded as an `sgv` entry (`type`, integer `sgv` in mg/dL, `date`, `dateString`, `direction`, and `device`). The same glucose timestamp is uploaded once, so the regular poll does not create a duplicate entry.
 

@@ -33,7 +33,8 @@
           "fallback_stale_minutes": "Considérer la glycémie comme périmée après (minutes)",
           "fallback_high_limit_entity": "Entité du seuil haut (mg/dL)",
           "fallback_low_limit_entity": "Entité du seuil bas (mg/dL)",
-          "fallback_simulate_entity": "Entité de simulation d'une panne CareLink"
+          "fallback_simulate_entity": "Entité de simulation d'une panne CareLink",
+          "phone_hybrid_mode": "Mode hybride en direct (toujours fusionner la glycémie/IOB plus récente du téléphone avec CareLink)"
         }
       }
     }
@@ -49,7 +50,8 @@
           "fallback_stale_minutes": "Considérer la glycémie comme périmée après (minutes)",
           "fallback_high_limit_entity": "Entité du seuil haut (mg/dL)",
           "fallback_low_limit_entity": "Entité du seuil bas (mg/dL)",
-          "fallback_simulate_entity": "Entité de simulation d'une panne CareLink"
+          "fallback_simulate_entity": "Entité de simulation d'une panne CareLink",
+          "phone_hybrid_mode": "Mode hybride en direct (toujours fusionner la glycémie/IOB plus récente du téléphone avec CareLink)"
         }
       }
     }

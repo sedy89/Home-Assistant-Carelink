@@ -109,9 +109,31 @@ def test_config_and_options_schemas_are_serializable():
                 high_limit_entity="input_number.high_glucose_limit",
                 low_limit_entity="input_number.low_glucose_limit",
                 simulate_entity="input_boolean.simulate_carelink_outage",
+                phone_hybrid_mode=False,
             )
         )
     )
+
+
+def test_fallback_schema_includes_hybrid_toggle_defaulting_off():
+    schema = build_fallback_schema()
+    keys = []
+    for marker in schema.schema:
+        key = getattr(marker, "schema", marker)
+        keys.append(str(key))
+        if str(key) == "phone_hybrid_mode":
+            assert marker.default() is False
+    assert "phone_hybrid_mode" in keys
+    enabled = build_fallback_schema(
+        FallbackSettings(
+            phone_notification_entity="sensor.phone_last_notification",
+            phone_hybrid_mode=True,
+        )
+    )
+    for marker in enabled.schema:
+        key = getattr(marker, "schema", marker)
+        if str(key) == "phone_hybrid_mode":
+            assert marker.default() is True
 
 
 def test_options_flow_does_not_assign_config_entry():
