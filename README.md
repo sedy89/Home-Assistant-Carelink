@@ -167,6 +167,21 @@ mode: single
 
 While `phone_fallback` is active and the optional high and low limit entities are configured, `sensor.active_notification` continues to update with a simulated high or low alert when glucose is outside those limits, and clears when glucose is back in range. Existing alarm automations that watch `sensor.active_notification` keep working during phone fallback. Live hybrid mode leaves CareLink's real notification in place.
 
+### Glucose history
+
+Both glucose sensors expose a compact `glucose_history` attribute: a chronologically sorted list of `[epoch_ms, value]` pairs covering the last 6 hours. The mg/dL sensor stores integer mg/dL values. The mmol/L sensor stores mmol/L values rounded to 1 decimal. CareLink `sgs` readings are the source of truth. While `phone_hybrid` or `phone_fallback` is active, live phone readings fill the chart until CareLink returns the pump history and backfills any offline gap.
+
+Dashboard cards such as `apexcharts-card` can read that attribute directly:
+
+```yaml
+type: custom:apexcharts-card
+graph_span: 6h
+series:
+  - entity: sensor.last_glucose_level_mg_dl
+    data_generator: |
+      return entity.attributes.glucose_history || [];
+```
+
 ### Nightscout
 To use the Nightscout uploader, it is mandatory to provide the Nightscout URL and the Nightscout API secret.
 The Nightscout uploader can upload all SG data and add Treatments with the amount of carbs and insulin.
