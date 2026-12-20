@@ -8,8 +8,10 @@ from custom_components.carelink.const import (
     BINARY_SENSOR_KEY_PUMP_COMM_STATE,
     CONF_FALLBACK_STALE_MINUTES,
     CONF_PHONE_NOTIFICATION_ENTITY,
+    CONF_PHONE_HYBRID_MODE,
     DATA_SOURCE_CARELINK,
     DATA_SOURCE_PHONE_FALLBACK,
+    DATA_SOURCE_PHONE_HYBRID,
     DEVICE_PUMP_MODEL,
     DEVICE_PUMP_NAME,
     DEVICE_PUMP_SERIAL,
@@ -21,7 +23,9 @@ from custom_components.carelink.const import (
     SENSOR_KEY_LASTSG_MMOL,
     SENSOR_KEY_LASTSG_TIMESTAMP,
     SENSOR_KEY_LASTSG_TREND,
+    SENSOR_KEY_PUMP_BATTERY_LEVEL,
     SENSOR_KEY_RESERVOIR_LEVEL,
+    SENSOR_KEY_SENSOR_DURATION_HOURS,
     SENSOR_KEY_SG_DELTA,
     SENSORS,
 )
@@ -106,6 +110,8 @@ def _carelink(mgdl, when, **extra):
         DEVICE_PUMP_NAME: "Pump",
         DEVICE_PUMP_MODEL: "780G",
         SENSOR_KEY_RESERVOIR_LEVEL: 40,
+        SENSOR_KEY_PUMP_BATTERY_LEVEL: 80,
+        SENSOR_KEY_SENSOR_DURATION_HOURS: 120,
         BINARY_SENSOR_KEY_PUMP_COMM_STATE: False,
         SENSOR_KEY_ACTIVE_INSULIN: 3.0,
         SENSOR_KEY_ACTIVE_NOTIFICATION: when,
@@ -656,6 +662,8 @@ def test_fallback_settings_are_optional_for_existing_entries():
     assert legacy.enabled is False
     assert legacy.stale_minutes == 12
     assert legacy.phone_notification_entity == ""
+    assert legacy.phone_hybrid_mode is False
+    assert legacy.hybrid_enabled is False
 
 
 def test_options_override_config_data_and_blank_disables_fallback():
@@ -684,6 +692,10 @@ def test_clean_fallback_options_strips_and_clamps_minutes():
     assert clean_fallback_options({CONF_FALLBACK_STALE_MINUTES: "nope"})[
         CONF_FALLBACK_STALE_MINUTES
     ] == 12
+    assert clean_fallback_options({})[CONF_PHONE_HYBRID_MODE] is False
+    assert clean_fallback_options({CONF_PHONE_HYBRID_MODE: True})[
+        CONF_PHONE_HYBRID_MODE
+    ] is True
 
 
 def test_cached_phone_reading_beats_stale_active_notification_count():
@@ -794,6 +806,157 @@ def test_fallback_stays_active_on_later_stale_poll_without_rehysteresis():
 
     assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
     assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+
+
+def _hybrid(**overrides) -> FallbackSettings:
+    values = {
+        "phone_notification_entity": "sensor.phone_last_notification",
+        "stale_minutes": STALE_MINUTES,
+        "phone_hybrid_mode": True,
+    }
+    values.update(overrides)
+    return FallbackSettings(**values)
+
+
+def test_hybrid_disabled_keeps_fresh_carelink_when_phone_is_newer():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 40, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 41, tzinfo=timezone.utc)
+    fresh = _carelink(120, carelink_at)
+    result = _resolve(
+        fresh,
+        _phone("↓ 105 mg/dL", "Active Insulin 1.4 U", when=phone_at),
+        now=now,
+        fallback=_enabled(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == carelink_at
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 3.0
+
+
+def test_hybrid_same_glucose_iob_repost_stays_on_carelink():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 36, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 37, tzinfo=timezone.utc)
+    fresh = _carelink(120, carelink_at)
+    result = _resolve(
+        fresh,
+        _phone("120 mg/dL", "Active Insulin 1.15 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == carelink_at
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 3.0
+    assert result[SENSOR_KEY_RESERVOIR_LEVEL] == 40
+
+
+def test_hybrid_overlays_newer_phone_glucose_and_keeps_carelink_pump_fields():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 40, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 41, tzinfo=timezone.utc)
+    fresh = _carelink(120, carelink_at)
+    result = _resolve(
+        fresh,
+        _phone("↓ 105 mg/dL", "Active Insulin 1.4 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+        previous_readings=[(carelink_at, 120)],
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 105
+    assert result[SENSOR_KEY_LASTSG_MMOL] == round(105 * MGDL_TO_MMOL, 2)
+    assert result[SENSOR_KEY_LASTSG_TREND] == "DOWN"
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == phone_at
+    assert result[SENSOR_KEY_SG_DELTA] == -15
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 1.4
+    assert result[SENSOR_KEY_PUMP_BATTERY_LEVEL] == 80
+    assert result[SENSOR_KEY_RESERVOIR_LEVEL] == 40
+    assert result[SENSOR_KEY_SENSOR_DURATION_HOURS] == 120
+    assert result[BINARY_SENSOR_KEY_PUMP_COMM_STATE] is False
+    assert result[f"{SENSOR_KEY_LASTSG_MGDL}_attributes"]["data_source"] == (
+        DATA_SOURCE_PHONE_HYBRID
+    )
+    assert fresh[SENSOR_KEY_LASTSG_MGDL] == 120
+
+
+def test_hybrid_same_glucose_after_missed_carelink_cycle():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 40, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 42, tzinfo=timezone.utc)
+    fresh = _carelink(120, carelink_at)
+    result = _resolve(
+        fresh,
+        _phone("120 mg/dL", "Active Insulin 1.1 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == phone_at
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 1.1
+    assert result[SENSOR_KEY_PUMP_BATTERY_LEVEL] == 80
+    assert result[SENSOR_KEY_RESERVOIR_LEVEL] == 40
+
+
+def test_hybrid_hard_failure_still_uses_phone_fallback():
+    result = _resolve(
+        None,
+        _phone("↑ 160 mg/dL", "Active Insulin 1.0 U"),
+        carelink_failed=True,
+        fallback=_hybrid(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+
+
+def test_hybrid_two_stale_polls_switch_to_phone_fallback():
+    stale = _carelink(100, NOW - timedelta(minutes=20))
+    result = _resolve(
+        stale,
+        _phone("↑ 160 mg/dL"),
+        consecutive_stale_polls=2,
+        fallback=_hybrid(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+
+
+def test_hybrid_one_stale_poll_does_not_switch_to_fallback():
+    stale = _carelink(100, NOW - timedelta(minutes=20))
+    result = _resolve(
+        stale,
+        _phone("↑ 160 mg/dL"),
+        consecutive_stale_polls=1,
+        fallback=_hybrid(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+    assert result[SENSOR_KEY_RESERVOIR_LEVEL] == 40
+
+
+def test_hybrid_keeps_carelink_iob_when_phone_has_none():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 40, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 41, tzinfo=timezone.utc)
+    result = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↓ 105 mg/dL", "Active Insulin — U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 3.0
 
 
 def test_limit_and_simulate_parsers():

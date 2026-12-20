@@ -26,14 +26,15 @@
       },
       "fallback": {
         "title": "Phone notification fallback",
-        "description": "Optional. When CareLink is unavailable or its glucose reading is older than the stale limit, a MiniMed Mobile status notification from the Android Companion app can supply the latest numeric glucose. Leave the phone notification entity empty to keep the fallback off.",
+        "description": "Optional. When CareLink is unavailable or its glucose reading is older than the stale limit, a MiniMed Mobile status notification from the Android Companion app can supply the latest numeric glucose. Leave the phone notification entity empty to keep the fallback off. Live hybrid mode is off by default and is used only when a phone notification entity is set.",
         "data": {
           "phone_notification_entity": "Phone last notification entity",
           "phone_active_notifications_entity": "Phone active notification count entity",
           "fallback_stale_minutes": "Treat glucose as stale after (minutes)",
           "fallback_high_limit_entity": "High glucose limit entity (mg/dL)",
           "fallback_low_limit_entity": "Low glucose limit entity (mg/dL)",
-          "fallback_simulate_entity": "Simulate CareLink outage entity"
+          "fallback_simulate_entity": "Simulate CareLink outage entity",
+          "phone_hybrid_mode": "Live hybrid mode (always merge newer phone glucose/IOB with CareLink)"
         }
       }
     }
@@ -42,14 +43,15 @@
     "step": {
       "init": {
         "title": "Phone notification fallback",
-        "description": "Optional. Leave the phone notification entity empty to disable the fallback. The active notification count entity is used only when another app overwrites the last notification. High and low limit entities must report a number in mg/dL. The simulate entity is an input_boolean; turn it on to exercise the same fallback path without waiting for an outage.",
+        "description": "Optional. Leave the phone notification entity empty to disable the fallback. The active notification count entity is used only when another app overwrites the last notification. High and low limit entities must report a number in mg/dL. The simulate entity is an input_boolean; turn it on to exercise the same fallback path without waiting for an outage. Live hybrid mode is off by default and is used only when a phone notification entity is set.",
         "data": {
           "phone_notification_entity": "Phone last notification entity",
           "phone_active_notifications_entity": "Phone active notification count entity",
           "fallback_stale_minutes": "Treat glucose as stale after (minutes)",
           "fallback_high_limit_entity": "High glucose limit entity (mg/dL)",
           "fallback_low_limit_entity": "Low glucose limit entity (mg/dL)",
-          "fallback_simulate_entity": "Simulate CareLink outage entity"
+          "fallback_simulate_entity": "Simulate CareLink outage entity",
+          "phone_hybrid_mode": "Live hybrid mode (always merge newer phone glucose/IOB with CareLink)"
         }
       }
     }

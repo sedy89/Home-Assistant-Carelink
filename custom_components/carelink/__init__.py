@@ -92,6 +92,7 @@ from .const import (
     SENSOR_KEY_DATA_SOURCE,
     DATA_SOURCE_CARELINK,
     DATA_SOURCE_PHONE_FALLBACK,
+    DATA_SOURCE_PHONE_HYBRID,
     MS_TIMEZONE_TO_IANA_MAP,
     SENSOR_KEY_TIME_TO_NEXT_CALIB_HOURS,
     carelink_message_id,
@@ -427,9 +428,17 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             _LOGGER.info(
                 "CareLink glucose is unavailable or stale; using phone notification fallback"
             )
+        elif source == DATA_SOURCE_PHONE_HYBRID and previous != DATA_SOURCE_PHONE_HYBRID:
+            _LOGGER.info(
+                "Phone glucose is newer than CareLink; using live hybrid merge"
+            )
         elif source == DATA_SOURCE_CARELINK and previous == DATA_SOURCE_PHONE_FALLBACK:
             _LOGGER.info(
                 "CareLink glucose is fresh again; phone notification fallback stopped"
+            )
+        elif source == DATA_SOURCE_CARELINK and previous == DATA_SOURCE_PHONE_HYBRID:
+            _LOGGER.info(
+                "CareLink glucose caught up; live hybrid merge stopped"
             )
 
     async def _async_update_data(self):
@@ -551,7 +560,10 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 if newest is None or ts_ms > newest:
                     newest = ts_ms
         stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP) if isinstance(data, dict) else None
-        if isinstance(stamp, datetime):
+        # Hybrid overlays a newer phone timestamp onto CareLink data. Track
+        # the CareLink SGV that was actually uploaded, not the phone overlay.
+        source = data.get(SENSOR_KEY_DATA_SOURCE) if isinstance(data, dict) else None
+        if source != DATA_SOURCE_PHONE_HYBRID and isinstance(stamp, datetime):
             try:
                 stamp_ms = _epoch_ms(stamp)
             except (OverflowError, OSError, ValueError):
@@ -563,7 +575,23 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if self._last_uploaded_sgv_ms is None or newest > self._last_uploaded_sgv_ms:
             self._last_uploaded_sgv_ms = newest
             self._last_uploaded_sgv_source = DATA_SOURCE_CARELINK
-            glucose = data.get(SENSOR_KEY_LASTSG_MGDL) if isinstance(data, dict) else None
+            glucose = None
+            if source != DATA_SOURCE_PHONE_HYBRID and isinstance(data, dict):
+                glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
+            if glucose is None and isinstance(sgs, list) and sgs:
+                newest_sg = None
+                newest_sg_ms = None
+                for sg in sgs:
+                    if not isinstance(sg, dict):
+                        continue
+                    ts_ms = self._carelink_sg_epoch_ms(sg.get("timestamp"))
+                    if ts_ms is None:
+                        continue
+                    if newest_sg_ms is None or ts_ms > newest_sg_ms:
+                        newest_sg_ms = ts_ms
+                        newest_sg = sg
+                if newest_sg is not None:
+                    glucose = newest_sg.get("sg")
             try:
                 self._last_uploaded_sgv_mgdl = (
                     int(round(float(glucose))) if glucose is not None else None
@@ -611,6 +639,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         try:
             if source == DATA_SOURCE_PHONE_FALLBACK:
                 await self._async_publish_phone_fallback(data)
+            elif source == DATA_SOURCE_PHONE_HYBRID:
+                await self._async_publish_phone_hybrid(data)
             elif source == DATA_SOURCE_CARELINK:
                 await self._async_publish_carelink(data)
         except Exception:
@@ -629,9 +659,30 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                     self._note_carelink_uploaded_sgv(data, recent)
                 except (OverflowError, OSError, ValueError):
                     pass
+        source = data.get(SENSOR_KEY_DATA_SOURCE) if isinstance(data, dict) else None
+        if source == DATA_SOURCE_PHONE_HYBRID:
+            recent = self._pending_recent_data
+            amount = None
+            if isinstance(recent, dict):
+                insulin = recent.get("activeInsulin")
+                if isinstance(insulin, dict):
+                    amount = insulin.get("amount")
+            self._remember_iob({SENSOR_KEY_ACTIVE_INSULIN: amount})
+            return
         self._remember_iob(data)
 
-    async def _async_publish_phone_fallback(self, data: dict) -> None:
+    async def _async_publish_phone_hybrid(self, data: dict) -> None:
+        """Upload CareLink history, then the live phone SGV and IOB.
+
+        CareLink is still online, so real boluses stay on the CareLink path.
+        Estimated correction boluses are never created in hybrid mode.
+        """
+        await self._async_publish_carelink(data)
+        await self._async_publish_phone_fallback(data, allow_estimated_bolus=False)
+
+    async def _async_publish_phone_fallback(
+        self, data: dict, *, allow_estimated_bolus: bool = True
+    ) -> None:
         """Upload the fallback glucose, live IOB, and a bolus when insulin rises.
 
         Device status carries ``pump.iob.bolusiob`` from the phone notification
@@ -655,7 +706,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         new_iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
         now = datetime.now(timezone.utc)
         bolus = None
-        if self._fallback_bolus_allowed(now):
+        if allow_estimated_bolus and self._fallback_bolus_allowed(now):
             bolus = _estimated_bolus(self._last_iob, new_iob)
         if not self.uploader:
             self._remember_iob(data)
@@ -701,7 +752,12 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             return
         if upload_sgv:
             self._last_uploaded_sgv_ms = ts_ms
-            self._last_uploaded_sgv_source = DATA_SOURCE_PHONE_FALLBACK
+            source = data.get(SENSOR_KEY_DATA_SOURCE)
+            self._last_uploaded_sgv_source = (
+                source
+                if source in {DATA_SOURCE_PHONE_FALLBACK, DATA_SOURCE_PHONE_HYBRID}
+                else DATA_SOURCE_PHONE_FALLBACK
+            )
             try:
                 self._last_uploaded_sgv_mgdl = int(round(float(glucose)))
             except (TypeError, ValueError):

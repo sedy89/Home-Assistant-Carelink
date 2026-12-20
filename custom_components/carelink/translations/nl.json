@@ -33,7 +33,8 @@
           "fallback_stale_minutes": "Glucose als verouderd beschouwen na (minuten)",
           "fallback_high_limit_entity": "Entiteit hoge glucoselimiet (mg/dL)",
           "fallback_low_limit_entity": "Entiteit lage glucoselimiet (mg/dL)",
-          "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren"
+          "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren",
+          "phone_hybrid_mode": "Live hybride modus (nieuwere telefoonglucose/IOB altijd direct combineren met CareLink)"
         }
       }
     }
@@ -49,7 +50,8 @@
           "fallback_stale_minutes": "Glucose als verouderd beschouwen na (minuten)",
           "fallback_high_limit_entity": "Entiteit hoge glucoselimiet (mg/dL)",
           "fallback_low_limit_entity": "Entiteit lage glucoselimiet (mg/dL)",
-          "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren"
+          "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren",
+          "phone_hybrid_mode": "Live hybride modus (nieuwere telefoonglucose/IOB altijd direct combineren met CareLink)"
         }
       }
     }
