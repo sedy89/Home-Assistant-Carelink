@@ -17,6 +17,14 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .api import CarelinkClient
+from .glucose_history import (
+    extract_carelink_sgs,
+    history_as_mmol,
+    merge_glucose_history,
+    merge_points,
+    positive_mgdl,
+    prune_points,
+)
 from .nightscout_uploader import NightscoutUploader
 from .phone_fallback import (
     PHONE_IOB_REPOST_SECONDS,
@@ -238,6 +246,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._carelink_pump_battery = None
         self._carelink_pump_reservoir = None
         self._carelink_pump_levels_at = None
+        self._carelink_glucose_history: list[tuple[int, int]] = []
+        self._phone_glucose_history: list[tuple[int, int]] = []
 
         if UPLOADER in hass.data[DOMAIN][entry.entry_id]:
             self.uploader = hass.data[DOMAIN][entry.entry_id][UPLOADER]
@@ -491,6 +501,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             and isinstance(self._pending_recent_data, dict)
         ):
             self._remember_carelink_pump_levels(self._pending_recent_data, now)
+            self._remember_carelink_glucose_history(self._pending_recent_data, now)
 
         try:
             data = resolve_update(
@@ -533,6 +544,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         await self._async_publish_nightscout(data)
         self._log_source_change(data)
         self._remember_glucose(data)
+        self._remember_phone_glucose_history(data, now)
+        self._attach_glucose_history(data, now)
         return data
 
     def _nightscout_zone(self):
@@ -549,6 +562,72 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
         if iob is not None:
             self._last_iob = iob
+
+    def _remember_carelink_glucose_history(self, recent, now: datetime) -> None:
+        """Merge the latest CareLink ``sgs`` into the 6-hour history buffer."""
+        sgs = recent.get("sgs") if isinstance(recent, dict) else None
+        incoming = extract_carelink_sgs(sgs, self._carelink_sg_epoch_ms)
+        if incoming:
+            self._carelink_glucose_history = merge_points(
+                self._carelink_glucose_history, incoming
+            )
+        try:
+            now_ms = _epoch_ms(now)
+        except (OverflowError, OSError, ValueError):
+            return
+        self._carelink_glucose_history = prune_points(
+            self._carelink_glucose_history, now_ms
+        )
+
+    def _remember_phone_glucose_history(self, data: dict, now: datetime) -> None:
+        """Keep live phone readings using the resolved glucose timestamp."""
+        if not isinstance(data, dict):
+            return
+        source = data.get(SENSOR_KEY_DATA_SOURCE)
+        if source not in (DATA_SOURCE_PHONE_HYBRID, DATA_SOURCE_PHONE_FALLBACK):
+            try:
+                self._phone_glucose_history = prune_points(
+                    self._phone_glucose_history, _epoch_ms(now)
+                )
+            except (OverflowError, OSError, ValueError):
+                pass
+            return
+        stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
+        mgdl = positive_mgdl(data.get(SENSOR_KEY_LASTSG_MGDL))
+        if not isinstance(stamp, datetime) or mgdl is None:
+            return
+        try:
+            ts_ms = _epoch_ms(stamp)
+            now_ms = _epoch_ms(now)
+        except (OverflowError, OSError, ValueError):
+            return
+        existing = {point[0] for point in self._phone_glucose_history}
+        if ts_ms not in existing:
+            self._phone_glucose_history.append((ts_ms, mgdl))
+        self._phone_glucose_history = prune_points(self._phone_glucose_history, now_ms)
+
+    def _attach_glucose_history(self, data: dict, now: datetime) -> None:
+        """Expose merged ``glucose_history`` on both glucose sensor attributes."""
+        if not isinstance(data, dict):
+            return
+        try:
+            now_ms = _epoch_ms(now)
+        except (OverflowError, OSError, ValueError):
+            now_ms = _epoch_ms(datetime.now(timezone.utc))
+        history_mgdl = merge_glucose_history(
+            self._carelink_glucose_history,
+            self._phone_glucose_history,
+            now_ms,
+        )
+        history_mmol = history_as_mmol(history_mgdl)
+        for key, history in (
+            (SENSOR_KEY_LASTSG_MGDL, history_mgdl),
+            (SENSOR_KEY_LASTSG_MMOL, history_mmol),
+        ):
+            attr_key = f"{key}_attributes"
+            attributes = dict(data.get(attr_key) or {})
+            attributes["glucose_history"] = history
+            data[attr_key] = attributes
 
     def _carelink_sg_epoch_ms(self, timestamp) -> int | None:
         """UTC epoch milliseconds for a CareLink SG timestamp string."""
