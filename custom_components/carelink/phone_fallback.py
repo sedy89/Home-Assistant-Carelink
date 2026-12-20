@@ -48,6 +48,14 @@ MINIMED_PACKAGE_PREFIX = "com.medtronic.diabetes.minimedmobile"
 # CareLink reports sensor glucose in mg/dL and derives mmol/L with this factor.
 MGDL_TO_MMOL = 0.0555
 GLUCOSE_DELTA_MAX_AGE_MINUTES = 30
+# MiniMed Mobile re-posts the same glucose when only active insulin changes.
+# A bumped post_time inside this window is the same measurement, not a new one.
+PHONE_GLUCOSE_CYCLE_SECONDS = 270
+# Ignore a same-value prior this close when computing delta, so a 1-minute
+# IOB re-post does not hide the earlier distinct reading.
+GLUCOSE_DELTA_DUPLICATE_MAX_AGE = timedelta(minutes=3)
+# Stale CareLink must persist across this many polls before phone fallback.
+STALE_CARELINK_POLLS_BEFORE_FALLBACK = 2
 
 SIMULATED_HIGH_ALERT = "Simulated high glucose alert"
 SIMULATED_LOW_ALERT = "Simulated low glucose alert"
@@ -201,21 +209,83 @@ def parse_limit(value: Any) -> float | None:
         return None
 
 
+def phone_reading_is_fresh(
+    reading: PhoneReading | None, stale_minutes: int, now: datetime
+) -> bool:
+    """Return True when a parsed phone reading is still inside the stale window."""
+    if reading is None:
+        return False
+    return _is_fresh(reading.timestamp, stale_minutes, now)
+
+
+def newest_phone_reading(
+    *readings: PhoneReading | None,
+    stale_minutes: int,
+    now: datetime,
+) -> PhoneReading | None:
+    """Return the newest still-fresh reading, ignoring expired cache entries."""
+    valid = [
+        reading
+        for reading in readings
+        if phone_reading_is_fresh(reading, stale_minutes, now)
+    ]
+    if not valid:
+        return None
+    return max(valid, key=lambda item: _as_utc(item.timestamp))
+
+
 def read_phone_reading(
     phone_state: Any,
     active_state: Any,
     stale_minutes: int,
     now: datetime,
+    cached: PhoneReading | None = None,
 ) -> PhoneReading | None:
     """Return a fresh MiniMed status reading from the phone sensors.
 
     The active-notification sensor is consulted only when the last-notification
-    sensor is missing, stale, or not a MiniMed status notification.
+    sensor is missing, stale, or not a MiniMed status notification. A cached
+    reading is kept when it is newer than that parse and still fresh, so a
+    transient empty notification cannot fall back to a stale active-count
+    snapshot.
     """
     primary = _reading_from_sensor_state(phone_state, stale_minutes, now)
-    if primary is not None:
-        return primary
-    return _reading_from_active_notifications(active_state, stale_minutes, now)
+    parsed = (
+        primary
+        if primary is not None
+        else _reading_from_active_notifications(active_state, stale_minutes, now)
+    )
+    return newest_phone_reading(
+        parsed, cached, stale_minutes=stale_minutes, now=now
+    )
+
+
+def is_iob_glucose_repost(
+    mgdl: int,
+    timestamp: datetime,
+    previous_mgdl: int | float | None,
+    previous_first_seen: datetime | None,
+    cycle_seconds: int = PHONE_GLUCOSE_CYCLE_SECONDS,
+) -> bool:
+    """True when the same glucose was re-posted before a new reading cycle."""
+    if previous_mgdl is None or previous_first_seen is None:
+        return False
+    try:
+        if int(round(float(previous_mgdl))) != int(mgdl):
+            return False
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(previous_first_seen, datetime) or not isinstance(
+        timestamp, datetime
+    ):
+        return False
+    age = _as_utc(timestamp) - _as_utc(previous_first_seen)
+    return timedelta(0) <= age < timedelta(seconds=cycle_seconds)
+
+
+def carelink_status(data: dict, stale_minutes: int, now: datetime) -> str:
+    """Classify a parsed CareLink payload as ok, stale, or unavailable."""
+    return _carelink_status(data, stale_minutes, now)
 
 
 def resolve_update(
@@ -230,6 +300,11 @@ def resolve_update(
     previous_data: dict | None = None,
     previous_readings: list[tuple[datetime, float]] | None = None,
     now: datetime | None = None,
+    cached_reading: PhoneReading | None = None,
+    previous_phone_mgdl: int | float | None = None,
+    previous_phone_first_seen: datetime | None = None,
+    consecutive_stale_polls: int | None = None,
+    already_in_fallback: bool = False,
 ) -> dict | None:
     """Choose CareLink data or a phone fallback payload.
 
@@ -237,14 +312,33 @@ def resolve_update(
     the coordinator can leave entities unavailable. A parsed but empty or
     stale CareLink payload is returned unchanged when the phone has nothing
     fresher.
+
+    ``consecutive_stale_polls`` defaults to None so direct callers keep the
+    previous behaviour of switching on the first stale CareLink poll. The
+    coordinator passes the live count and requires two stale polls unless
+    CareLink failed hard or fallback is already active.
     """
     moment = now or datetime.now(timezone.utc)
-    carelink_ok = (
-        not carelink_failed
-        and carelink_data is not None
-        and _carelink_status(carelink_data, fallback.stale_minutes, moment) == "ok"
-    )
+    status = None
+    if not carelink_failed and carelink_data is not None:
+        status = _carelink_status(carelink_data, fallback.stale_minutes, moment)
+    carelink_ok = status == "ok"
     if carelink_ok:
+        return _stamp_source(dict(carelink_data), DATA_SOURCE_CARELINK)
+
+    hard_failure = (
+        carelink_failed
+        or carelink_data is None
+        or status == "unavailable"
+    )
+    hold_stale_carelink = (
+        not hard_failure
+        and status == "stale"
+        and not already_in_fallback
+        and consecutive_stale_polls is not None
+        and consecutive_stale_polls < STALE_CARELINK_POLLS_BEFORE_FALLBACK
+    )
+    if hold_stale_carelink:
         return _stamp_source(dict(carelink_data), DATA_SOURCE_CARELINK)
 
     if fallback.enabled:
@@ -253,13 +347,9 @@ def resolve_update(
             active_state,
             fallback.stale_minutes,
             moment,
+            cached=cached_reading,
         )
         if reading is not None:
-            status = (
-                "failed"
-                if carelink_failed or carelink_data is None
-                else _carelink_status(carelink_data, fallback.stale_minutes, moment)
-            )
             base: dict[str, Any] = {}
             if (
                 not carelink_failed
@@ -274,6 +364,8 @@ def resolve_update(
                 previous_readings=previous_readings or [],
                 high_limit=high_limit,
                 low_limit=low_limit,
+                previous_phone_mgdl=previous_phone_mgdl,
+                previous_phone_first_seen=previous_phone_first_seen,
             )
 
     if carelink_failed or carelink_data is None:
@@ -333,6 +425,8 @@ def _apply_phone_reading(
     previous_readings: list[tuple[datetime, float]],
     high_limit: float | None,
     low_limit: float | None,
+    previous_phone_mgdl: int | float | None = None,
+    previous_phone_first_seen: datetime | None = None,
 ) -> dict:
     data = dict(base)
     data[SENSOR_KEY_LASTSG_MGDL] = reading.mgdl
@@ -340,8 +434,16 @@ def _apply_phone_reading(
     data[SENSOR_KEY_LASTSG_TREND] = reading.trend
     data[SENSOR_KEY_LASTSG_TIMESTAMP] = reading.timestamp
     data[SENSOR_KEY_UPDATE_TIMESTAMP] = reading.timestamp
+    delta_timestamp = reading.timestamp
+    if is_iob_glucose_repost(
+        reading.mgdl,
+        reading.timestamp,
+        previous_phone_mgdl,
+        previous_phone_first_seen,
+    ):
+        delta_timestamp = previous_phone_first_seen
     data[SENSOR_KEY_SG_DELTA] = _glucose_delta(
-        reading.mgdl, reading.timestamp, previous_readings
+        reading.mgdl, delta_timestamp, previous_readings
     )
     if reading.active_insulin is None:
         data[SENSOR_KEY_ACTIVE_INSULIN] = None
@@ -422,6 +524,13 @@ def _glucose_delta(
             continue
         age = current_utc - _as_utc(prev_ts)
         if age <= timedelta(0):
+            continue
+        if (
+            age < GLUCOSE_DELTA_DUPLICATE_MAX_AGE
+            and prev_value == float(current_mgdl)
+        ):
+            # Same glucose re-posted a minute later is not a new comparison
+            # point. Keep walking toward the earlier distinct reading.
             continue
         if age <= window:
             return float(current_mgdl) - prev_value

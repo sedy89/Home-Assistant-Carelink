@@ -402,6 +402,21 @@ def test_fallback_device_status_matches_carelink_iob_format_without_pump_levels(
     assert uploader.build_fallback_device_status(None, when, timezone.utc) is None
     assert uploader.build_fallback_device_status(-0.1, when, timezone.utc) is None
 
+    carried = uploader.build_fallback_device_status(
+        1.2,
+        when,
+        timezone.utc,
+        battery={"percent": 80, "status": "normal"},
+        reservoir=40,
+    )
+    assert carried["pump"]["battery"] == {"percent": 80, "status": "normal"}
+    assert carried["pump"]["reservoir"] == 40
+    omitted_zero = uploader.build_fallback_device_status(
+        1.2, when, timezone.utc, battery={"percent": 0}, reservoir=None
+    )
+    assert "battery" not in omitted_zero["pump"]
+    assert "reservoir" not in omitted_zero["pump"]
+
     for amount in (1.2, 0, 0.0, "1,20"):
         record = uploader.build_fallback_device_status(amount, when, timezone.utc)
         reference = uploader._NightscoutUploader__getDeviceStatus(
@@ -427,14 +442,18 @@ def test_fallback_device_status_matches_carelink_iob_format_without_pump_levels(
     assert "reservoir" not in zoned["pump"]
 
 
-def test_send_fallback_reading_posts_iob_and_strips_stale_pump_fields():
+def test_send_fallback_reading_posts_iob_and_carried_pump_levels():
     async def scenario():
         uploader, posts = _recording_uploader()
         when = datetime(2026, 6, 1, 12, 15, tzinfo=timezone.utc)
         entry = uploader.build_fallback_sgv_entry(150, when, "UP", timezone.utc)
-        status = uploader.build_fallback_device_status(1.2, when, timezone.utc)
-        status["pump"]["battery"] = {"percent": 80}
-        status["pump"]["reservoir"] = 40
+        status = uploader.build_fallback_device_status(
+            1.2,
+            when,
+            timezone.utc,
+            battery={"percent": 80, "status": "normal", "voltage": 1.5},
+            reservoir=40,
+        )
         status["pump"]["status"] = {"status": "OK"}
 
         assert await uploader.send_fallback_reading(entry, None, status) == (True, True)
@@ -448,9 +467,13 @@ def test_send_fallback_reading_posts_iob_and_strips_stale_pump_fields():
             "bolusiob": 1.2,
             "timestamp": "2026-06-01T12:15:00.000Z",
         }
-        assert set(posted["pump"].keys()) == {"iob"}
-        assert "battery" not in posted
-        assert "reservoir" not in posted
+        assert posted["pump"]["battery"] == {
+            "percent": 80,
+            "status": "normal",
+            "voltage": 1.5,
+        }
+        assert posted["pump"]["reservoir"] == 40
+        assert "status" not in posted["pump"]
         assert status["pump"]["battery"]["percent"] == 80
 
         posts.clear()

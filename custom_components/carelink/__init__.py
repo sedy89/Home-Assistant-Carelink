@@ -19,9 +19,13 @@ from homeassistant.helpers.update_coordinator import (
 from .api import CarelinkClient
 from .nightscout_uploader import NightscoutUploader
 from .phone_fallback import (
+    PHONE_GLUCOSE_CYCLE_SECONDS,
+    carelink_status,
     fallback_settings,
+    is_iob_glucose_repost,
     is_on_state,
     parse_limit,
+    read_phone_reading,
     resolve_update,
 )
 
@@ -98,12 +102,24 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 _LOGGER = logging.getLogger(__name__)
 # Ignore active-insulin noise below a twentieth of a unit.
 _MIN_ESTIMATED_BOLUS_U = 0.05
-# Phone-fallback SGV uploads stay at least this far after the last Nightscout
-# SGV, whether that last point came from CareLink or from phone fallback.
-# Pump readings arrive on a 5-minute cycle; 4 minutes blocks notification
-# refreshes that would otherwise duplicate or overwrite a fresher CareLink
-# point without delaying a real later fallback reading.
+# Phone-fallback SGV uploads stay at least this far after a CareLink
+# Nightscout point. Pump readings arrive on a 5-minute cycle; 4 minutes
+# blocks stale notifications that would otherwise overwrite a fresher
+# CareLink point.
 _FALLBACK_SGV_MIN_SPACING_MS = 240 * 1000
+# After a phone-fallback SGV, an unchanged glucose value is an IOB re-post
+# until almost a full pump cycle has passed. 285 s keeps a 4:00 re-post
+# from consuming the slot that the real 5:00 reading needs.
+_FALLBACK_SGV_UNCHANGED_SPACING_MS = 285 * 1000
+# A changed fallback glucose may upload sooner so a real 5-minute reading
+# is not dropped after an IOB re-post. 60 s still filters notification bounce.
+_FALLBACK_SGV_CHANGED_SPACING_MS = 60 * 1000
+# Carry CareLink battery and reservoir into fallback device status only
+# while those values are younger than this.
+_FALLBACK_PUMP_LEVEL_MAX_AGE = timedelta(minutes=60)
+# Estimated correction boluses wait until fallback has lasted this long so
+# a short CareLink delay cannot double-count a bolus CareLink later backfills.
+_FALLBACK_BOLUS_MIN_DURATION = timedelta(minutes=15)
 
 
 def _epoch_ms(moment: datetime) -> int:
@@ -219,7 +235,18 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._pending_recent_data = None
         self._pending_timezone = None
         self._last_uploaded_sgv_ms = None
+        self._last_uploaded_sgv_mgdl = None
+        self._last_uploaded_sgv_source = None
         self._last_iob = None
+        self._last_phone_reading = None
+        self._last_phone_glucose_mgdl = None
+        self._last_phone_glucose_trend = None
+        self._last_phone_glucose_first_seen = None
+        self._consecutive_stale_carelink_polls = 0
+        self._fallback_started_at = None
+        self._carelink_pump_battery = None
+        self._carelink_pump_reservoir = None
+        self._carelink_pump_levels_at = None
 
         if UPLOADER in hass.data[DOMAIN][entry.entry_id]:
             self.uploader = hass.data[DOMAIN][entry.entry_id][UPLOADER]
@@ -252,9 +279,144 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if self._recent_glucose and self._recent_glucose[-1][0] == timestamp:
             self._recent_glucose[-1] = (timestamp, value)
             return
+        if self._recent_glucose:
+            last_ts, last_value = self._recent_glucose[-1]
+            if (
+                last_value == value
+                and isinstance(last_ts, datetime)
+                and isinstance(timestamp, datetime)
+            ):
+                age = timestamp - last_ts
+                if timedelta(0) < age < timedelta(seconds=PHONE_GLUCOSE_CYCLE_SECONDS):
+                    # IOB-only re-post: keep the first-seen timestamp.
+                    return
         self._recent_glucose.append((timestamp, value))
         if len(self._recent_glucose) > 5:
             self._recent_glucose = self._recent_glucose[-5:]
+
+    def _cache_phone_reading(self, settings, now: datetime) -> None:
+        """Keep the newest fresh phone reading, including across empty notifications."""
+        if not settings.enabled:
+            return
+        reading = read_phone_reading(
+            self._entity_state(settings.phone_notification_entity),
+            self._entity_state(settings.phone_active_notifications_entity),
+            settings.stale_minutes,
+            now,
+            cached=self._last_phone_reading,
+        )
+        if reading is not None:
+            self._last_phone_reading = reading
+
+    def _note_phone_glucose(self, reading) -> None:
+        """Remember the first-seen time of the current phone glucose value."""
+        if reading is None:
+            return
+        if is_iob_glucose_repost(
+            reading.mgdl,
+            reading.timestamp,
+            self._last_phone_glucose_mgdl,
+            self._last_phone_glucose_first_seen,
+        ):
+            self._last_phone_glucose_trend = reading.trend
+            return
+        self._last_phone_glucose_mgdl = reading.mgdl
+        self._last_phone_glucose_trend = reading.trend
+        self._last_phone_glucose_first_seen = reading.timestamp
+
+    def _note_carelink_poll(self, carelink_data, carelink_failed, settings, now) -> None:
+        """Count consecutive stale CareLink polls. Fresh CareLink resets it."""
+        if carelink_failed or not isinstance(carelink_data, dict):
+            return
+        status = carelink_status(carelink_data, settings.stale_minutes, now)
+        if status == "ok":
+            self._consecutive_stale_carelink_polls = 0
+            return
+        if status == "stale":
+            self._consecutive_stale_carelink_polls += 1
+
+    def _already_in_fallback(self) -> bool:
+        previous = getattr(self, "data", None)
+        return (
+            isinstance(previous, dict)
+            and previous.get(SENSOR_KEY_DATA_SOURCE) == DATA_SOURCE_PHONE_FALLBACK
+        )
+
+    def _note_fallback_episode(self, data: dict, now: datetime) -> None:
+        """Track how long the current phone-fallback episode has lasted."""
+        source = data.get(SENSOR_KEY_DATA_SOURCE) if isinstance(data, dict) else None
+        if source == DATA_SOURCE_PHONE_FALLBACK:
+            if self._fallback_started_at is None:
+                self._fallback_started_at = now
+            return
+        self._fallback_started_at = None
+
+    def _fallback_bolus_allowed(self, now: datetime) -> bool:
+        started = self._fallback_started_at
+        if started is None:
+            return False
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        moment = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        return (moment - started) >= _FALLBACK_BOLUS_MIN_DURATION
+
+    def _remember_carelink_pump_levels(self, recent, now: datetime) -> None:
+        """Keep the last CareLink battery and reservoir Nightscout can reuse."""
+        if not isinstance(recent, dict) or not recent:
+            return
+        battery = {}
+        status = recent.get("conduitBatteryStatus")
+        if status is not None:
+            battery["status"] = status
+        voltage = _non_negative_number(recent.get("conduitBatteryLevel"))
+        if voltage is not None:
+            battery["voltage"] = voltage
+        percent = self._carelink_battery_percent(recent)
+        if percent is not None:
+            battery["percent"] = percent
+        reservoir = _non_negative_number(recent.get("reservoirRemainingUnits"))
+        if not battery and reservoir is None:
+            return
+        if battery:
+            self._carelink_pump_battery = battery
+        if reservoir is not None:
+            self._carelink_pump_reservoir = reservoir
+        self._carelink_pump_levels_at = now
+
+    def _carelink_battery_percent(self, recent: dict):
+        """Integer pump battery percent from 1 to 100, or None."""
+        pump_missing = recent.get("pumpBatteryLevelPercent") in (None, "", UNAVAILABLE)
+        if pump_missing:
+            chosen = recent.get("medicalDeviceBatteryLevelPercent")
+        else:
+            pump_number = _non_negative_number(recent.get("pumpBatteryLevelPercent"))
+            if pump_number == 0:
+                chosen = recent.get("medicalDeviceBatteryLevelPercent")
+            elif pump_number is None:
+                return None
+            else:
+                chosen = recent.get("pumpBatteryLevelPercent")
+        number = _non_negative_number(chosen)
+        if number is None:
+            return None
+        percent = int(round(number))
+        if abs(number - percent) > 1e-9:
+            return None
+        if 1 <= percent <= 100:
+            return percent
+        return None
+
+    def _fallback_pump_levels(self, now: datetime):
+        """Return cached CareLink battery and reservoir when they are recent."""
+        stamped = self._carelink_pump_levels_at
+        if stamped is None:
+            return None, None
+        if stamped.tzinfo is None:
+            stamped = stamped.replace(tzinfo=timezone.utc)
+        moment = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        if (moment - stamped) >= _FALLBACK_PUMP_LEVEL_MAX_AGE:
+            return None, None
+        return self._carelink_pump_battery, self._carelink_pump_reservoir
 
     def _log_source_change(self, data: dict) -> None:
         """Log a source switch without glucose values or account details."""
@@ -292,6 +454,16 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if not isinstance(previous_data, dict):
             previous_data = None
 
+        now = datetime.now(timezone.utc)
+        self._cache_phone_reading(settings, now)
+        self._note_carelink_poll(carelink_data, carelink_failed, settings, now)
+        if (
+            not carelink_failed
+            and isinstance(carelink_data, dict)
+            and isinstance(self._pending_recent_data, dict)
+        ):
+            self._remember_carelink_pump_levels(self._pending_recent_data, now)
+
         try:
             data = resolve_update(
                 carelink_data,
@@ -309,6 +481,12 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 ),
                 previous_data=previous_data,
                 previous_readings=list(self._recent_glucose),
+                now=now,
+                cached_reading=self._last_phone_reading,
+                previous_phone_mgdl=self._last_phone_glucose_mgdl,
+                previous_phone_first_seen=self._last_phone_glucose_first_seen,
+                consecutive_stale_polls=self._consecutive_stale_carelink_polls,
+                already_in_fallback=self._already_in_fallback(),
             )
         except Exception:
             _LOGGER.debug("Phone notification fallback could not be applied", exc_info=True)
@@ -321,6 +499,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if data is None:
             raise UpdateFailed("CareLink data is unavailable")
 
+        self._note_fallback_episode(data, now)
+        self._note_phone_glucose(self._last_phone_reading)
         await self._async_publish_nightscout(data)
         self._log_source_change(data)
         self._remember_glucose(data)
@@ -382,15 +562,43 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             return
         if self._last_uploaded_sgv_ms is None or newest > self._last_uploaded_sgv_ms:
             self._last_uploaded_sgv_ms = newest
+            self._last_uploaded_sgv_source = DATA_SOURCE_CARELINK
+            glucose = data.get(SENSOR_KEY_LASTSG_MGDL) if isinstance(data, dict) else None
+            try:
+                self._last_uploaded_sgv_mgdl = (
+                    int(round(float(glucose))) if glucose is not None else None
+                )
+            except (TypeError, ValueError):
+                self._last_uploaded_sgv_mgdl = None
 
-    def _fallback_sgv_allowed(self, ts_ms: int) -> bool:
-        """Allow a phone-fallback SGV only after the 4-minute spacing."""
+    def _fallback_sgv_allowed(self, ts_ms: int, mgdl=None) -> bool:
+        """Allow a phone-fallback SGV after the source-specific spacing.
+
+        After a CareLink upload, 240 s still blocks a stale notification from
+        overwriting that point. After a fallback upload, an unchanged glucose
+        value waits 285 s so an IOB re-post cannot steal the next pump slot,
+        while a changed value may upload after 60 s.
+        """
         last = self._last_uploaded_sgv_ms
         if last is None:
             return True
         if ts_ms <= last:
             return False
-        return (ts_ms - last) >= _FALLBACK_SGV_MIN_SPACING_MS
+        elapsed = ts_ms - last
+        if self._last_uploaded_sgv_source != DATA_SOURCE_PHONE_FALLBACK:
+            return elapsed >= _FALLBACK_SGV_MIN_SPACING_MS
+        current = None
+        previous = self._last_uploaded_sgv_mgdl
+        try:
+            if mgdl is not None:
+                current = int(round(float(mgdl)))
+            if previous is not None:
+                previous = int(round(float(previous)))
+        except (TypeError, ValueError):
+            current = None
+        if current is not None and previous is not None and current == previous:
+            return elapsed >= _FALLBACK_SGV_UNCHANGED_SPACING_MS
+        return elapsed >= _FALLBACK_SGV_CHANGED_SPACING_MS
 
     async def _async_publish_nightscout(self, data: dict) -> None:
         """Upload after the CareLink / phone-fallback choice.
@@ -428,11 +636,11 @@ class CarelinkCoordinator(DataUpdateCoordinator):
 
         Device status carries ``pump.iob.bolusiob`` from the phone notification
         when active insulin is a number greater than or equal to zero.
-        Battery and reservoir are not included. A missing active insulin
-        uploads no device status. A fallback SGV is posted only when its
-        timestamp is at least 240 seconds after the last uploaded SGV from
-        CareLink or phone fallback. Live IOB and an estimated bolus still
-        upload when they change during that cooldown.
+        Recent CareLink battery and reservoir values are included when they
+        are younger than 60 minutes. A missing active insulin uploads no
+        device status. A fallback SGV is posted only after the source-specific
+        spacing. Live IOB still uploads when it changes during that cooldown.
+        An estimated bolus waits until fallback has been active for 15 minutes.
         """
         stamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
         glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
@@ -443,17 +651,21 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         except (OverflowError, OSError, ValueError):
             return
 
-        upload_sgv = self._fallback_sgv_allowed(ts_ms)
+        upload_sgv = self._fallback_sgv_allowed(ts_ms, glucose)
         new_iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
+        now = datetime.now(timezone.utc)
+        bolus = None
+        if self._fallback_bolus_allowed(now):
+            bolus = _estimated_bolus(self._last_iob, new_iob)
         if not self.uploader:
             self._remember_iob(data)
             return
 
         zone = self._nightscout_zone()
-        bolus = _estimated_bolus(self._last_iob, new_iob)
         iob_changed = new_iob is not None and new_iob != self._last_iob
         send_iob = new_iob is not None and (upload_sgv or iob_changed)
         if not upload_sgv and not send_iob and bolus is None:
+            self._remember_iob(data)
             return
         try:
             entry = None
@@ -472,8 +684,9 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 )
             device_status = None
             if send_iob:
+                battery, reservoir = self._fallback_pump_levels(now)
                 device_status = self.uploader.build_fallback_device_status(
-                    new_iob, stamp, zone
+                    new_iob, stamp, zone, battery=battery, reservoir=reservoir
                 )
                 if device_status is None:
                     raise ValueError("phone fallback active insulin was not uploadable")
@@ -488,6 +701,11 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             return
         if upload_sgv:
             self._last_uploaded_sgv_ms = ts_ms
+            self._last_uploaded_sgv_source = DATA_SOURCE_PHONE_FALLBACK
+            try:
+                self._last_uploaded_sgv_mgdl = int(round(float(glucose)))
+            except (TypeError, ValueError):
+                self._last_uploaded_sgv_mgdl = None
         self._remember_iob(data)
 
     async def _async_fetch_carelink_data(self):

@@ -32,6 +32,7 @@ from custom_components.carelink.phone_fallback import (
     SIMULATED_LOW_ALERT,
     SIMULATED_LOW_ID,
     FallbackSettings,
+    PhoneReading,
     clean_fallback_options,
     fallback_settings,
     is_on_state,
@@ -127,6 +128,11 @@ def _resolve(carelink_data, phone, **overrides):
         previous_data=overrides.pop("previous_data", None),
         previous_readings=overrides.pop("previous_readings", None),
         now=overrides.pop("now", NOW),
+        cached_reading=overrides.pop("cached_reading", None),
+        previous_phone_mgdl=overrides.pop("previous_phone_mgdl", None),
+        previous_phone_first_seen=overrides.pop("previous_phone_first_seen", None),
+        consecutive_stale_polls=overrides.pop("consecutive_stale_polls", None),
+        already_in_fallback=overrides.pop("already_in_fallback", False),
     )
 
 
@@ -678,6 +684,116 @@ def test_clean_fallback_options_strips_and_clamps_minutes():
     assert clean_fallback_options({CONF_FALLBACK_STALE_MINUTES: "nope"})[
         CONF_FALLBACK_STALE_MINUTES
     ] == 12
+
+
+def test_cached_phone_reading_beats_stale_active_notification_count():
+    fresh_at = NOW - timedelta(minutes=1)
+    stale_at = NOW - timedelta(minutes=12)
+    cached = PhoneReading(
+        mgdl=154,
+        mmol=round(154 * MGDL_TO_MMOL, 2),
+        trend="UP",
+        active_insulin=1.2,
+        timestamp=fresh_at,
+    )
+    prefix = f"{PACKAGE}_100"
+    active = State(
+        "1",
+        {
+            f"android.title_{prefix}": "↑ 100 mg/dL",
+            f"{prefix}_post_time": _ms(stale_at),
+            f"{prefix}_channel_id": "STATUS_CHANNEL_ID_1",
+        },
+    )
+    empty_channel = _phone("", "", channel="PUMP_NOTIFICATION_CHANNEL")
+
+    without_cache = read_phone_reading(empty_channel, active, STALE_MINUTES, NOW)
+    with_cache = read_phone_reading(
+        empty_channel, active, STALE_MINUTES, NOW, cached=cached
+    )
+    expired = PhoneReading(
+        mgdl=140,
+        mmol=round(140 * MGDL_TO_MMOL, 2),
+        trend="NONE",
+        active_insulin=1.0,
+        timestamp=NOW - timedelta(minutes=13),
+    )
+
+    assert without_cache is not None and without_cache.mgdl == 100
+    assert with_cache is not None and with_cache.mgdl == 154
+    assert with_cache.timestamp == fresh_at
+    assert (
+        read_phone_reading(
+            empty_channel, None, STALE_MINUTES, NOW, cached=expired
+        )
+        is None
+    )
+
+
+def test_glucose_delta_ignores_one_minute_iob_repost_duplicate():
+    first = NOW - timedelta(minutes=6)
+    second = NOW - timedelta(minutes=1)
+    repost = NOW - timedelta(seconds=20)
+    result = _resolve(
+        None,
+        _phone("↑ 119 mg/dL", "Active Insulin 1.15 U", when=repost),
+        carelink_failed=True,
+        previous_readings=[(first, 100), (second, 119)],
+        previous_phone_mgdl=119,
+        previous_phone_first_seen=second,
+    )
+
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 119
+    assert result[SENSOR_KEY_SG_DELTA] == 19
+
+
+def test_one_stale_carelink_poll_stays_on_carelink():
+    stale = _carelink(100, NOW - timedelta(minutes=20))
+    result = _resolve(
+        stale,
+        _phone("↑ 160 mg/dL"),
+        consecutive_stale_polls=1,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 100
+
+
+def test_two_stale_carelink_polls_switch_to_phone_fallback():
+    stale = _carelink(100, NOW - timedelta(minutes=20))
+    result = _resolve(
+        stale,
+        _phone("↑ 160 mg/dL"),
+        consecutive_stale_polls=2,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+
+
+def test_hard_carelink_failure_switches_to_fallback_immediately():
+    result = _resolve(
+        None,
+        _phone("↑ 160 mg/dL"),
+        carelink_failed=True,
+        consecutive_stale_polls=0,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
+
+
+def test_fallback_stays_active_on_later_stale_poll_without_rehysteresis():
+    stale = _carelink(100, NOW - timedelta(minutes=20))
+    result = _resolve(
+        stale,
+        _phone("↑ 160 mg/dL"),
+        consecutive_stale_polls=1,
+        already_in_fallback=True,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 160
 
 
 def test_limit_and_simulate_parsers():
