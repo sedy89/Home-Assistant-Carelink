@@ -756,7 +756,9 @@ def test_glucose_delta_ignores_one_minute_iob_repost_duplicate():
     )
 
     assert result[SENSOR_KEY_LASTSG_MGDL] == 119
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == second
     assert result[SENSOR_KEY_SG_DELTA] == 19
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 1.15
 
 
 def test_one_stale_carelink_poll_stays_on_carelink():
@@ -942,6 +944,120 @@ def test_hybrid_one_stale_poll_does_not_switch_to_fallback():
     assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
     assert result[SENSOR_KEY_LASTSG_MGDL] == 160
     assert result[SENSOR_KEY_RESERVOIR_LEVEL] == 40
+
+
+def test_hybrid_does_not_simulate_or_clear_carelink_alerts():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 40, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 41, tzinfo=timezone.utc)
+    high = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↑ 210 mg/dL", "Active Insulin 1.4 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+        high_limit=180,
+        low_limit=70,
+    )
+    in_range = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↓ 105 mg/dL", "Active Insulin 1.4 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+        high_limit=180,
+        low_limit=70,
+    )
+    low = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↓ 65 mg/dL", "Active Insulin 1.4 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+        high_limit=180,
+        low_limit=70,
+    )
+    fallback_high = _resolve(
+        None,
+        _phone("↑ 210 mg/dL", when=phone_at),
+        carelink_failed=True,
+        now=now,
+        fallback=_hybrid(),
+        high_limit=180,
+        low_limit=70,
+    )
+
+    assert high[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert high[SENSOR_KEY_LASTSG_MGDL] == 210
+    assert high[SENSOR_KEY_ACTIVE_NOTIFICATION] == carelink_at
+    assert high[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == (
+        "BC_SID_HIGH_SG_CHECK_BG"
+    )
+    assert high[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS].get("message") != (
+        SIMULATED_HIGH_ALERT
+    )
+    assert in_range[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert in_range[SENSOR_KEY_ACTIVE_NOTIFICATION] == carelink_at
+    assert in_range[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == (
+        "BC_SID_HIGH_SG_CHECK_BG"
+    )
+    assert low[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert low[SENSOR_KEY_LASTSG_MGDL] == 65
+    assert low[SENSOR_KEY_ACTIVE_NOTIFICATION] == carelink_at
+    assert low[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == (
+        "BC_SID_HIGH_SG_CHECK_BG"
+    )
+    assert low[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS].get("message") != (
+        SIMULATED_LOW_ALERT
+    )
+    assert fallback_high[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert fallback_high[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["message"] == (
+        SIMULATED_HIGH_ALERT
+    )
+    assert fallback_high[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == (
+        SIMULATED_HIGH_ID
+    )
+
+
+def test_hybrid_iob_repost_keeps_first_seen_glucose_timestamp():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    first_seen = datetime(2026, 6, 1, 14, 41, 12, tzinfo=timezone.utc)
+    repost = datetime(2026, 6, 1, 14, 43, 49, tzinfo=timezone.utc)
+    later = datetime(2026, 6, 1, 14, 46, 42, tzinfo=timezone.utc)
+    changed = datetime(2026, 6, 1, 14, 44, 0, tzinfo=timezone.utc)
+    held = _resolve(
+        _carelink(180, carelink_at),
+        _phone("210 mg/dL", "Active Insulin 1.05 U", when=repost),
+        now=repost + timedelta(seconds=20),
+        fallback=_hybrid(),
+        previous_phone_mgdl=210,
+        previous_phone_first_seen=first_seen,
+        previous_readings=[(carelink_at, 180), (first_seen, 210)],
+    )
+    advanced = _resolve(
+        _carelink(180, carelink_at),
+        _phone("210 mg/dL", "Active Insulin 0.95 U", when=later),
+        now=later + timedelta(seconds=10),
+        fallback=_hybrid(),
+        previous_phone_mgdl=210,
+        previous_phone_first_seen=first_seen,
+    )
+    changed_value = _resolve(
+        _carelink(180, carelink_at),
+        _phone("↓ 214 mg/dL", "Active Insulin 0.95 U", when=changed),
+        now=changed + timedelta(seconds=10),
+        fallback=_hybrid(),
+        previous_phone_mgdl=210,
+        previous_phone_first_seen=first_seen,
+    )
+
+    assert held[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert held[SENSOR_KEY_LASTSG_MGDL] == 210
+    assert held[SENSOR_KEY_LASTSG_TIMESTAMP] == first_seen
+    assert held[SENSOR_KEY_LASTSG_TREND] == "NONE"
+    assert held[SENSOR_KEY_ACTIVE_INSULIN] == 1.05
+    assert advanced[SENSOR_KEY_LASTSG_TIMESTAMP] == later
+    assert advanced[SENSOR_KEY_ACTIVE_INSULIN] == 0.95
+    assert changed_value[SENSOR_KEY_LASTSG_MGDL] == 214
+    assert changed_value[SENSOR_KEY_LASTSG_TIMESTAMP] == changed
+    assert changed_value[SENSOR_KEY_LASTSG_TREND] == "DOWN"
 
 
 def test_hybrid_keeps_carelink_iob_when_phone_has_none():
