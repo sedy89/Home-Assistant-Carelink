@@ -682,17 +682,40 @@ class NightscoutUploader:
             "notes": ESTIMATED_BOLUS_NOTE,
         }
 
-    def build_fallback_device_status(self, active_insulin, when, tz):
+    def _fallback_battery(self, battery):
+        """Return a Nightscout battery object, or None when nothing is usable.
+
+        Percent is kept only as an integer from 1 to 100. Status and voltage
+        are copied when CareLink reported them. A missing or zero percent is
+        omitted so Nightscout does not flash ``0%``.
+        """
+        if not isinstance(battery, dict) or not battery:
+            return None
+        cleaned = {}
+        status = battery.get("status")
+        if status is not None and not (isinstance(status, str) and not status.strip()):
+            cleaned["status"] = status
+        voltage = self.__numeric(battery.get("voltage"))
+        if voltage is not None:
+            cleaned["voltage"] = voltage
+        percent = self.__integer_percent(self.__numeric(battery.get("percent")))
+        if percent is not None:
+            cleaned["percent"] = percent
+        return cleaned or None
+
+    def build_fallback_device_status(
+        self, active_insulin, when, tz, battery=None, reservoir=None
+    ):
         """Build a Nightscout devicestatus record for phone-fallback IOB.
 
         ``pump.iob.bolusiob`` is the live active insulin, including ``0``.
         ``pump.iob.timestamp`` and ``created_at`` are that reading's time in
-        the same UTC form ``__getDeviceStatus()`` writes. Battery and
-        reservoir are omitted: a fallback notification does not report them,
-        and a previous CareLink value must not be sent as if it were new.
-        Returns None when active insulin is missing or not a finite number
-        greater than or equal to zero, so the caller does not post an empty
-        device status.
+        the same UTC form ``__getDeviceStatus()`` writes. Optional ``battery``
+        and ``reservoir`` are included only when the caller passes last known
+        CareLink values. Missing values are omitted; they are never replaced
+        with ``0``. Returns None when active insulin is missing or not a
+        finite number greater than or equal to zero, so the caller does not
+        post an empty device status.
         """
         amount = self.__numeric(active_insulin, minimum=0)
         if amount is None:
@@ -700,24 +723,31 @@ class NightscoutUploader:
         created_at = self.__as_utc_iso(when, tz)
         if not created_at:
             return None
+        pump = {
+            "iob": {
+                "bolusiob": round(amount, 2),
+                "timestamp": created_at,
+            }
+        }
+        cleaned_battery = self._fallback_battery(battery)
+        if cleaned_battery:
+            pump["battery"] = cleaned_battery
+        reservoir_value = self.__numeric(reservoir, minimum=0)
+        if reservoir_value is not None:
+            pump["reservoir"] = reservoir_value
         return {
             "device": NS_USER_AGENT,
             "created_at": created_at,
-            "pump": {
-                "iob": {
-                    "bolusiob": round(amount, 2),
-                    "timestamp": created_at,
-                }
-            },
+            "pump": pump,
         }
 
     def _fallback_device_status_for_upload(self, device_status):
         """Return the fallback devicestatus to post.
 
-        ``None`` means the caller asked not to send one. A dict is reduced
-        to live IOB: battery, reservoir, and any other pump fields are left
-        out. An unusable dict returns ``False`` so the upload is retried
-        instead of posting an empty device status.
+        ``None`` means the caller asked not to send one. A dict keeps live
+        IOB and any valid carried-forward battery or reservoir. Other pump
+        fields are left out. An unusable dict returns ``False`` so the upload
+        is retried instead of posting an empty device status.
         """
         if device_status is None:
             return None
@@ -737,15 +767,23 @@ class NightscoutUploader:
         device = device_status.get("device")
         if not isinstance(device, str) or not device.strip():
             device = NS_USER_AGENT
+        cleaned_pump = {
+            "iob": {
+                "bolusiob": round(amount, 2),
+                "timestamp": timestamp,
+            }
+        }
+        if isinstance(pump, dict):
+            cleaned_battery = self._fallback_battery(pump.get("battery"))
+            if cleaned_battery:
+                cleaned_pump["battery"] = cleaned_battery
+            reservoir_value = self.__numeric(pump.get("reservoir"), minimum=0)
+            if reservoir_value is not None:
+                cleaned_pump["reservoir"] = reservoir_value
         return {
             "device": device.strip(),
             "created_at": created_at,
-            "pump": {
-                "iob": {
-                    "bolusiob": round(amount, 2),
-                    "timestamp": timestamp,
-                }
-            },
+            "pump": cleaned_pump,
         }
 
     async def send_fallback_reading(self, sgv_entry, treatment=None, device_status=None):
