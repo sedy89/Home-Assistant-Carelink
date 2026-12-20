@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 from custom_components.carelink.const import (
     BINARY_SENSOR_KEY_PUMP_COMM_STATE,
+    CONF_FALLBACK_HIGH_SNOOZE_MINUTES,
+    CONF_FALLBACK_LOW_SNOOZE_MINUTES,
     CONF_FALLBACK_STALE_MINUTES,
     CONF_PHONE_NOTIFICATION_ENTITY,
     CONF_PHONE_HYBRID_MODE,
@@ -19,6 +21,8 @@ from custom_components.carelink.const import (
     SENSOR_KEY_ACTIVE_NOTIFICATION,
     SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS,
     SENSOR_KEY_DATA_SOURCE,
+    SENSOR_KEY_LAST_ALARM,
+    SENSOR_KEY_LAST_ALARM_ATTRS,
     SENSOR_KEY_LASTSG_MGDL,
     SENSOR_KEY_LASTSG_MMOL,
     SENSOR_KEY_LASTSG_TIMESTAMP,
@@ -37,11 +41,16 @@ from custom_components.carelink.phone_fallback import (
     SIMULATED_LOW_ID,
     FallbackSettings,
     PhoneReading,
+    classify_glucose_alert,
     clean_fallback_options,
+    empty_last_alert_tracker,
     fallback_settings,
     is_on_state,
+    note_carelink_glucose_alerts,
     parse_limit,
+    parse_snooze_minutes,
     read_phone_reading,
+    resolve_snooze_minutes,
     resolve_update,
 )
 
@@ -139,6 +148,9 @@ def _resolve(carelink_data, phone, **overrides):
         previous_phone_first_seen=overrides.pop("previous_phone_first_seen", None),
         consecutive_stale_polls=overrides.pop("consecutive_stale_polls", None),
         already_in_fallback=overrides.pop("already_in_fallback", False),
+        high_snooze_minutes=overrides.pop("high_snooze_minutes", None),
+        low_snooze_minutes=overrides.pop("low_snooze_minutes", None),
+        last_alert_ts=overrides.pop("last_alert_ts", None),
     )
 
 
@@ -1088,3 +1100,236 @@ def test_limit_and_simulate_parsers():
     assert is_on_state("off") is False
     assert is_on_state(None) is False
     assert is_on_state(True) is False
+
+
+def test_legacy_fallback_settings_get_default_snooze_minutes():
+    settings = fallback_settings({"cl_token": "token"}, {})
+    assert settings.high_snooze_minutes == 40
+    assert settings.low_snooze_minutes == 15
+    assert settings.high_snooze_entity == ""
+    assert settings.low_snooze_entity == ""
+    cleaned = clean_fallback_options(
+        {
+            CONF_FALLBACK_HIGH_SNOOZE_MINUTES: 300,
+            CONF_FALLBACK_LOW_SNOOZE_MINUTES: -4,
+        }
+    )
+    assert cleaned[CONF_FALLBACK_HIGH_SNOOZE_MINUTES] == 240
+    assert cleaned[CONF_FALLBACK_LOW_SNOOZE_MINUTES] == 0
+    assert clean_fallback_options({CONF_FALLBACK_HIGH_SNOOZE_MINUTES: "nope"})[
+        CONF_FALLBACK_HIGH_SNOOZE_MINUTES
+    ] == 40
+
+
+def test_classify_glucose_alert_message_ids():
+    assert classify_glucose_alert("BC_SID_HIGH_SG_CHECK_BG") == "high"
+    assert classify_glucose_alert("BC_SID_SG_APPROACH_HIGH_LIMIT_CHECK_BG") == "high"
+    assert classify_glucose_alert("BC_SID_LOW_SD_CHECK_BG") == "low"
+    assert classify_glucose_alert("BC_SID_LOW_SG_CHECK_BG") == "low"
+    assert classify_glucose_alert("BC_MESSAGE_SG_UNDER_50_MG_DL") == "low"
+    assert classify_glucose_alert(SIMULATED_HIGH_ID) == "high"
+    assert classify_glucose_alert(SIMULATED_LOW_ID) == "low"
+    assert classify_glucose_alert("BC_MESSAGE_PUMP_BATTERY_OUT_LIMIT") is None
+    assert classify_glucose_alert(None) is None
+
+
+def test_resolve_snooze_minutes_prefers_valid_entity_then_default():
+    assert parse_snooze_minutes("20") == 20
+    assert parse_snooze_minutes(0) == 0
+    assert parse_snooze_minutes("unavailable") is None
+    assert parse_snooze_minutes(-1) is None
+    assert resolve_snooze_minutes("25", 40) == 25
+    assert resolve_snooze_minutes("0", 40) == 0
+    assert resolve_snooze_minutes("unavailable", 40) == 40
+    assert resolve_snooze_minutes(None, 15) == 15
+    assert resolve_snooze_minutes("nope", 15) == 15
+
+
+def test_carelink_pump_alarm_is_recorded_per_direction():
+    tracker = empty_last_alert_tracker()
+    high_at = NOW - timedelta(minutes=6)
+    low_at = NOW - timedelta(minutes=3)
+    note_carelink_glucose_alerts(
+        tracker,
+        {
+            SENSOR_KEY_LAST_ALARM: high_at,
+            SENSOR_KEY_LAST_ALARM_ATTRS: {"messageId": "BC_SID_HIGH_SG_CHECK_BG"},
+            SENSOR_KEY_ACTIVE_NOTIFICATION: high_at,
+            SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS: {
+                "messageId": "BC_SID_SG_APPROACH_HIGH_LIMIT_CHECK_BG"
+            },
+        },
+    )
+    note_carelink_glucose_alerts(
+        tracker,
+        {
+            SENSOR_KEY_LAST_ALARM: low_at,
+            SENSOR_KEY_LAST_ALARM_ATTRS: {"messageId": "BC_SID_LOW_SG_CHECK_BG"},
+        },
+    )
+    note_carelink_glucose_alerts(
+        tracker,
+        {
+            SENSOR_KEY_LAST_ALARM: NOW,
+            SENSOR_KEY_LAST_ALARM_ATTRS: {
+                "messageId": "BC_MESSAGE_PUMP_BATTERY_OUT_LIMIT"
+            },
+        },
+    )
+    assert tracker["high"] == high_at
+    assert tracker["low"] == low_at
+
+
+def _high_fallback(when, last_alert_ts, **overrides):
+    values = {
+        "carelink_failed": True,
+        "high_limit": 180,
+        "low_limit": 70,
+        "high_snooze_minutes": 40,
+        "low_snooze_minutes": 15,
+        "last_alert_ts": last_alert_ts,
+        "now": when,
+    }
+    values.update(overrides)
+    return _resolve(None, _phone("↑ 210 mg/dL", when=when - timedelta(minutes=1)), **values)
+
+
+def _low_fallback(when, last_alert_ts, **overrides):
+    values = {
+        "carelink_failed": True,
+        "high_limit": 180,
+        "low_limit": 70,
+        "high_snooze_minutes": 40,
+        "low_snooze_minutes": 15,
+        "last_alert_ts": last_alert_ts,
+        "now": when,
+    }
+    values.update(overrides)
+    return _resolve(None, _phone("↓ 65 mg/dL", when=when - timedelta(minutes=1)), **values)
+
+
+def test_real_pump_high_alarm_suppresses_simulated_fallback_alert():
+    tracker = empty_last_alert_tracker()
+    tracker["high"] = NOW - timedelta(minutes=6)
+    result = _high_fallback(NOW, tracker)
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION] is None
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] == {}
+    assert tracker["high"] == NOW - timedelta(minutes=6)
+
+
+def test_real_pump_low_alarm_suppresses_simulated_fallback_alert():
+    tracker = empty_last_alert_tracker()
+    tracker["low"] = NOW - timedelta(minutes=6)
+    result = _low_fallback(NOW, tracker)
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION] is None
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] == {}
+
+
+def test_simulated_alert_fires_once_snooze_elapses():
+    tracker = empty_last_alert_tracker()
+    tracker["high"] = NOW - timedelta(minutes=40)
+    result = _high_fallback(NOW, tracker)
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION] is not None
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == SIMULATED_HIGH_ID
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["snooze_minutes"] == 40
+    assert tracker["high"] == NOW
+
+
+def test_simulated_alert_fires_then_clears_on_next_poll_during_snooze():
+    tracker = empty_last_alert_tracker()
+    first = _high_fallback(NOW, tracker)
+    second = _high_fallback(NOW + timedelta(minutes=1), tracker)
+    later = _high_fallback(NOW + timedelta(minutes=40), tracker)
+
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION] is not None
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["message"] == SIMULATED_HIGH_ALERT
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["source"] == DATA_SOURCE_PHONE_FALLBACK
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["glucose_mgdl"] == 210
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["limit_mgdl"] == 180
+    assert second[SENSOR_KEY_ACTIVE_NOTIFICATION] is None
+    assert second[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] == {}
+    assert later[SENSOR_KEY_ACTIVE_NOTIFICATION] is not None
+    assert later[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == SIMULATED_HIGH_ID
+
+
+def test_rapid_boundary_oscillation_does_not_repeat_low_alert():
+    tracker = empty_last_alert_tracker()
+    low = _resolve(
+        None,
+        _phone("69 mg/dL", when=NOW - timedelta(minutes=1)),
+        carelink_failed=True,
+        high_limit=180,
+        low_limit=70,
+        high_snooze_minutes=40,
+        low_snooze_minutes=15,
+        last_alert_ts=tracker,
+        now=NOW,
+    )
+    inside = _resolve(
+        None,
+        _phone("70 mg/dL", when=NOW),
+        carelink_failed=True,
+        high_limit=180,
+        low_limit=70,
+        high_snooze_minutes=40,
+        low_snooze_minutes=15,
+        last_alert_ts=tracker,
+        now=NOW + timedelta(minutes=1),
+    )
+    low_again = _resolve(
+        None,
+        _phone("69 mg/dL", when=NOW + timedelta(minutes=1)),
+        carelink_failed=True,
+        high_limit=180,
+        low_limit=70,
+        high_snooze_minutes=40,
+        low_snooze_minutes=15,
+        last_alert_ts=tracker,
+        now=NOW + timedelta(minutes=2),
+    )
+
+    assert low[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == SIMULATED_LOW_ID
+    assert inside[SENSOR_KEY_ACTIVE_NOTIFICATION] is None
+    assert tracker["low"] == NOW
+    assert low_again[SENSOR_KEY_ACTIVE_NOTIFICATION] is None
+    assert low_again[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] == {}
+
+
+def test_snooze_zero_keeps_legacy_immediate_alert_behavior():
+    tracker = empty_last_alert_tracker()
+    first = _high_fallback(NOW, tracker, high_snooze_minutes=0)
+    second = _high_fallback(NOW + timedelta(minutes=1), tracker, high_snooze_minutes=0)
+
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION] is not None
+    assert first[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["snooze_minutes"] == 0
+    assert second[SENSOR_KEY_ACTIVE_NOTIFICATION] is not None
+    assert second[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == SIMULATED_HIGH_ID
+
+
+def test_hybrid_still_never_fires_simulated_alerts_with_snooze_tracker():
+    carelink_at = datetime(2026, 6, 1, 14, 35, tzinfo=timezone.utc)
+    phone_at = datetime(2026, 6, 1, 14, 40, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 14, 41, tzinfo=timezone.utc)
+    tracker = empty_last_alert_tracker()
+    result = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↑ 210 mg/dL", "Active Insulin 1.4 U", when=phone_at),
+        now=now,
+        fallback=_hybrid(),
+        high_limit=180,
+        low_limit=70,
+        high_snooze_minutes=0,
+        low_snooze_minutes=0,
+        last_alert_ts=tracker,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION] == carelink_at
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS]["messageId"] == (
+        "BC_SID_HIGH_SG_CHECK_BG"
+    )
+    assert result[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS].get("message") != (
+        SIMULATED_HIGH_ALERT
+    )
+    assert tracker["high"] is None
+    assert tracker["low"] is None

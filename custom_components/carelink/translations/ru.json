@@ -34,6 +34,10 @@
           "fallback_high_limit_entity": "Сущность верхнего предела глюкозы (mg/dL)",
           "fallback_low_limit_entity": "Сущность нижнего предела глюкозы (mg/dL)",
           "fallback_simulate_entity": "Сущность имитации недоступности CareLink",
+          "fallback_high_snooze_entity": "Сущность повтора сигнала высокой глюкозы (минуты)",
+          "fallback_low_snooze_entity": "Сущность повтора сигнала низкой глюкозы (минуты)",
+          "fallback_high_snooze_minutes": "Повтор сигнала высокой глюкозы (минуты)",
+          "fallback_low_snooze_minutes": "Повтор сигнала низкой глюкозы (минуты)",
           "phone_hybrid_mode": "Живой гибридный режим (всегда сразу объединять более новые значения глюкозы/IOB с телефона с CareLink)"
         }
       }
@@ -51,6 +55,10 @@
           "fallback_high_limit_entity": "Сущность верхнего предела глюкозы (mg/dL)",
           "fallback_low_limit_entity": "Сущность нижнего предела глюкозы (mg/dL)",
           "fallback_simulate_entity": "Сущность имитации недоступности CareLink",
+          "fallback_high_snooze_entity": "Сущность повтора сигнала высокой глюкозы (минуты)",
+          "fallback_low_snooze_entity": "Сущность повтора сигнала низкой глюкозы (минуты)",
+          "fallback_high_snooze_minutes": "Повтор сигнала высокой глюкозы (минуты)",
+          "fallback_low_snooze_minutes": "Повтор сигнала низкой глюкозы (минуты)",
           "phone_hybrid_mode": "Живой гибридный режим (всегда сразу объединять более новые значения глюкозы/IOB с телефона с CareLink)"
         }
       }

@@ -18,7 +18,11 @@ from .const import (
     BINARY_SENSOR_KEY_PUMP_COMM_STATE,
     BINARY_SENSOR_KEY_SENSOR_COMM_STATE,
     CONF_FALLBACK_HIGH_LIMIT_ENTITY,
+    CONF_FALLBACK_HIGH_SNOOZE_ENTITY,
+    CONF_FALLBACK_HIGH_SNOOZE_MINUTES,
     CONF_FALLBACK_LOW_LIMIT_ENTITY,
+    CONF_FALLBACK_LOW_SNOOZE_ENTITY,
+    CONF_FALLBACK_LOW_SNOOZE_MINUTES,
     CONF_FALLBACK_SIMULATE_ENTITY,
     CONF_FALLBACK_STALE_MINUTES,
     CONF_PHONE_ACTIVE_NOTIFICATIONS_ENTITY,
@@ -27,17 +31,25 @@ from .const import (
     DATA_SOURCE_CARELINK,
     DATA_SOURCE_PHONE_FALLBACK,
     DATA_SOURCE_PHONE_HYBRID,
+    DEFAULT_FALLBACK_HIGH_SNOOZE_MINUTES,
+    DEFAULT_FALLBACK_LOW_SNOOZE_MINUTES,
     DEFAULT_FALLBACK_STALE_MINUTES,
     DEVICE_PUMP_MODEL,
     DEVICE_PUMP_NAME,
     DEVICE_PUMP_SERIAL,
+    MAX_FALLBACK_HIGH_SNOOZE_MINUTES,
+    MAX_FALLBACK_LOW_SNOOZE_MINUTES,
     MAX_FALLBACK_STALE_MINUTES,
+    MIN_FALLBACK_HIGH_SNOOZE_MINUTES,
+    MIN_FALLBACK_LOW_SNOOZE_MINUTES,
     MIN_FALLBACK_STALE_MINUTES,
     SENSOR_KEY_ACTIVE_INSULIN,
     SENSOR_KEY_ACTIVE_INSULIN_ATTRS,
     SENSOR_KEY_ACTIVE_NOTIFICATION,
     SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS,
     SENSOR_KEY_DATA_SOURCE,
+    SENSOR_KEY_LAST_ALARM,
+    SENSOR_KEY_LAST_ALARM_ATTRS,
     SENSOR_KEY_LASTSG_MGDL,
     SENSOR_KEY_LASTSG_MMOL,
     SENSOR_KEY_LASTSG_TIMESTAMP,
@@ -77,8 +89,15 @@ FALLBACK_OPTION_KEYS = (
     CONF_FALLBACK_HIGH_LIMIT_ENTITY,
     CONF_FALLBACK_LOW_LIMIT_ENTITY,
     CONF_FALLBACK_SIMULATE_ENTITY,
+    CONF_FALLBACK_HIGH_SNOOZE_ENTITY,
+    CONF_FALLBACK_LOW_SNOOZE_ENTITY,
+    CONF_FALLBACK_HIGH_SNOOZE_MINUTES,
+    CONF_FALLBACK_LOW_SNOOZE_MINUTES,
     CONF_PHONE_HYBRID_MODE,
 )
+
+ALERT_DIRECTION_HIGH = "high"
+ALERT_DIRECTION_LOW = "low"
 
 _CONNECTION_KEYS = (
     BINARY_SENSOR_KEY_PUMP_COMM_STATE,
@@ -129,6 +148,10 @@ class FallbackSettings:
     high_limit_entity: str = ""
     low_limit_entity: str = ""
     simulate_entity: str = ""
+    high_snooze_entity: str = ""
+    low_snooze_entity: str = ""
+    high_snooze_minutes: int = DEFAULT_FALLBACK_HIGH_SNOOZE_MINUTES
+    low_snooze_minutes: int = DEFAULT_FALLBACK_LOW_SNOOZE_MINUTES
     phone_hybrid_mode: bool = False
 
     @property
@@ -174,6 +197,26 @@ def clean_fallback_options(raw: dict | None) -> dict[str, Any]:
         CONF_FALLBACK_HIGH_LIMIT_ENTITY: text(CONF_FALLBACK_HIGH_LIMIT_ENTITY),
         CONF_FALLBACK_LOW_LIMIT_ENTITY: text(CONF_FALLBACK_LOW_LIMIT_ENTITY),
         CONF_FALLBACK_SIMULATE_ENTITY: text(CONF_FALLBACK_SIMULATE_ENTITY),
+        CONF_FALLBACK_HIGH_SNOOZE_ENTITY: text(CONF_FALLBACK_HIGH_SNOOZE_ENTITY),
+        CONF_FALLBACK_LOW_SNOOZE_ENTITY: text(CONF_FALLBACK_LOW_SNOOZE_ENTITY),
+        CONF_FALLBACK_HIGH_SNOOZE_MINUTES: _coerce_snooze_minutes(
+            raw.get(
+                CONF_FALLBACK_HIGH_SNOOZE_MINUTES,
+                DEFAULT_FALLBACK_HIGH_SNOOZE_MINUTES,
+            ),
+            default=DEFAULT_FALLBACK_HIGH_SNOOZE_MINUTES,
+            minimum=MIN_FALLBACK_HIGH_SNOOZE_MINUTES,
+            maximum=MAX_FALLBACK_HIGH_SNOOZE_MINUTES,
+        ),
+        CONF_FALLBACK_LOW_SNOOZE_MINUTES: _coerce_snooze_minutes(
+            raw.get(
+                CONF_FALLBACK_LOW_SNOOZE_MINUTES,
+                DEFAULT_FALLBACK_LOW_SNOOZE_MINUTES,
+            ),
+            default=DEFAULT_FALLBACK_LOW_SNOOZE_MINUTES,
+            minimum=MIN_FALLBACK_LOW_SNOOZE_MINUTES,
+            maximum=MAX_FALLBACK_LOW_SNOOZE_MINUTES,
+        ),
         CONF_PHONE_HYBRID_MODE: _coerce_bool(raw.get(CONF_PHONE_HYBRID_MODE, False)),
     }
 
@@ -200,6 +243,10 @@ def fallback_settings(
         high_limit_entity=cleaned[CONF_FALLBACK_HIGH_LIMIT_ENTITY],
         low_limit_entity=cleaned[CONF_FALLBACK_LOW_LIMIT_ENTITY],
         simulate_entity=cleaned[CONF_FALLBACK_SIMULATE_ENTITY],
+        high_snooze_entity=cleaned[CONF_FALLBACK_HIGH_SNOOZE_ENTITY],
+        low_snooze_entity=cleaned[CONF_FALLBACK_LOW_SNOOZE_ENTITY],
+        high_snooze_minutes=cleaned[CONF_FALLBACK_HIGH_SNOOZE_MINUTES],
+        low_snooze_minutes=cleaned[CONF_FALLBACK_LOW_SNOOZE_MINUTES],
         phone_hybrid_mode=cleaned[CONF_PHONE_HYBRID_MODE],
     )
 
@@ -224,6 +271,104 @@ def parse_limit(value: Any) -> float | None:
         return float(text)
     except ValueError:
         return None
+
+
+def parse_snooze_minutes(value: Any) -> float | None:
+    """Return a non-negative snooze duration in minutes, or None if invalid."""
+    parsed = parse_limit(value)
+    if parsed is None or parsed < 0:
+        return None
+    return parsed
+
+
+def resolve_snooze_minutes(entity_value: Any, default_minutes: float) -> float:
+    """Use a valid snooze-entity state, otherwise the configured numeric default."""
+    parsed = parse_snooze_minutes(entity_value)
+    if parsed is not None:
+        return parsed
+    fallback = parse_snooze_minutes(default_minutes)
+    if fallback is not None:
+        return fallback
+    return 0.0
+
+
+def classify_glucose_alert(message_id: Any) -> str | None:
+    """Map a CareLink or simulated messageId to ``high``, ``low``, or None."""
+    if not isinstance(message_id, str):
+        return None
+    text = message_id.strip().upper()
+    if not text:
+        return None
+    if "UNDER_50" in text or "LOW" in text:
+        return ALERT_DIRECTION_LOW
+    if "HIGH" in text:
+        return ALERT_DIRECTION_HIGH
+    return None
+
+
+def empty_last_alert_tracker() -> dict[str, datetime | None]:
+    """Return a fresh per-direction last-alert timestamp map."""
+    return {ALERT_DIRECTION_HIGH: None, ALERT_DIRECTION_LOW: None}
+
+
+def note_alert_timestamp(
+    tracker: dict[str, datetime | None],
+    direction: str | None,
+    timestamp: datetime | None,
+) -> None:
+    """Keep the newest timestamp for one alert direction."""
+    if direction not in (ALERT_DIRECTION_HIGH, ALERT_DIRECTION_LOW):
+        return
+    if not isinstance(timestamp, datetime):
+        return
+    stamp = _as_utc(timestamp)
+    previous = tracker.get(direction)
+    if previous is None or stamp > _as_utc(previous):
+        tracker[direction] = stamp
+
+
+def note_carelink_glucose_alerts(
+    tracker: dict[str, datetime | None], data: dict | None
+) -> None:
+    """Record real pump high/low alarms from a parsed CareLink payload."""
+    if not isinstance(data, dict):
+        return
+    for stamp_key, attr_key in (
+        (SENSOR_KEY_LAST_ALARM, SENSOR_KEY_LAST_ALARM_ATTRS),
+        (SENSOR_KEY_ACTIVE_NOTIFICATION, SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS),
+    ):
+        attributes = data.get(attr_key)
+        if not isinstance(attributes, dict):
+            continue
+        direction = classify_glucose_alert(attributes.get("messageId"))
+        if direction is None:
+            continue
+        stamp = data.get(stamp_key)
+        if not isinstance(stamp, datetime):
+            stamp = _alarm_datetime(attributes)
+        note_alert_timestamp(tracker, direction, stamp)
+
+
+def simulated_alert_is_due(
+    now: datetime,
+    last_alert_ts: datetime | None,
+    snooze_minutes: float,
+) -> bool:
+    """True when a simulated alert may fire for this direction."""
+    if snooze_minutes <= 0 or last_alert_ts is None:
+        return True
+    if not isinstance(last_alert_ts, datetime):
+        return True
+    elapsed = _as_utc(now) - _as_utc(last_alert_ts)
+    return elapsed >= timedelta(minutes=snooze_minutes)
+
+
+def recorded_alert_timestamp(reading_timestamp: datetime, now: datetime) -> datetime:
+    """Record ``now``, or the reading time when it is not later than ``now``."""
+    moment = _as_utc(now)
+    if isinstance(reading_timestamp, datetime) and _as_utc(reading_timestamp) > moment:
+        return moment
+    return moment
 
 
 def phone_reading_is_fresh(
@@ -322,6 +467,9 @@ def resolve_update(
     previous_phone_first_seen: datetime | None = None,
     consecutive_stale_polls: int | None = None,
     already_in_fallback: bool = False,
+    high_snooze_minutes: float | None = None,
+    low_snooze_minutes: float | None = None,
+    last_alert_ts: dict[str, datetime | None] | None = None,
 ) -> dict | None:
     """Choose CareLink data or a phone fallback payload.
 
@@ -412,6 +560,10 @@ def resolve_update(
                 low_limit=low_limit,
                 previous_phone_mgdl=previous_phone_mgdl,
                 previous_phone_first_seen=previous_phone_first_seen,
+                now=moment,
+                high_snooze_minutes=high_snooze_minutes,
+                low_snooze_minutes=low_snooze_minutes,
+                last_alert_ts=last_alert_ts,
             )
 
     if carelink_failed or carelink_data is None:
@@ -439,6 +591,35 @@ def _coerce_minutes(value: Any) -> int:
         except (TypeError, ValueError):
             return DEFAULT_FALLBACK_STALE_MINUTES
     return max(MIN_FALLBACK_STALE_MINUTES, min(MAX_FALLBACK_STALE_MINUTES, minutes))
+
+
+def _coerce_snooze_minutes(
+    value: Any, *, default: int, minimum: int, maximum: int
+) -> int:
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        try:
+            minutes = int(float(value))
+        except (TypeError, ValueError):
+            return default
+    return max(minimum, min(maximum, minutes))
+
+
+def _alarm_datetime(attributes: dict) -> datetime | None:
+    """Read a CareLink alarm timestamp from parsed last-alarm attributes."""
+    for key in ("dateTime", "datetime", "timestamp"):
+        value = attributes.get(key)
+        if isinstance(value, datetime):
+            return _as_utc(value)
+        if isinstance(value, str) and value.strip():
+            text = value.strip().replace("Z", "+00:00")
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                continue
+            return _as_utc(parsed)
+    return None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -484,6 +665,10 @@ def _apply_phone_reading(
     low_limit: float | None,
     previous_phone_mgdl: int | float | None = None,
     previous_phone_first_seen: datetime | None = None,
+    now: datetime | None = None,
+    high_snooze_minutes: float | None = None,
+    low_snooze_minutes: float | None = None,
+    last_alert_ts: dict[str, datetime | None] | None = None,
 ) -> dict:
     data = dict(base)
     glucose_timestamp = _phone_glucose_timestamp(
@@ -506,7 +691,15 @@ def _apply_phone_reading(
     for key in _CONNECTION_KEYS:
         data[key] = True
     _apply_limit_notification(
-        data, reading, high_limit, low_limit, DATA_SOURCE_PHONE_FALLBACK
+        data,
+        reading,
+        high_limit,
+        low_limit,
+        DATA_SOURCE_PHONE_FALLBACK,
+        now=now,
+        high_snooze_minutes=high_snooze_minutes,
+        low_snooze_minutes=low_snooze_minutes,
+        last_alert_ts=last_alert_ts,
     )
     _ensure_device_fields(data, previous_data)
     return _stamp_source(data, DATA_SOURCE_PHONE_FALLBACK)
@@ -638,18 +831,44 @@ def _apply_limit_notification(
     high_limit: float | None,
     low_limit: float | None,
     source: str = DATA_SOURCE_PHONE_FALLBACK,
+    *,
+    now: datetime | None = None,
+    high_snooze_minutes: float | None = None,
+    low_snooze_minutes: float | None = None,
+    last_alert_ts: dict[str, datetime | None] | None = None,
 ) -> None:
     """Set or clear a simulated high/low alert from the configured limits."""
     glucose = float(reading.mgdl)
     alert = None
     limit = None
+    direction = None
+    snooze_minutes = 0.0
     if high_limit is not None and glucose > high_limit:
         alert = (SIMULATED_HIGH_ALERT, SIMULATED_HIGH_ID)
         limit = high_limit
+        direction = ALERT_DIRECTION_HIGH
+        snooze_minutes = (
+            DEFAULT_FALLBACK_HIGH_SNOOZE_MINUTES
+            if high_snooze_minutes is None
+            else float(high_snooze_minutes)
+        )
     elif low_limit is not None and glucose < low_limit:
         alert = (SIMULATED_LOW_ALERT, SIMULATED_LOW_ID)
         limit = low_limit
+        direction = ALERT_DIRECTION_LOW
+        snooze_minutes = (
+            DEFAULT_FALLBACK_LOW_SNOOZE_MINUTES
+            if low_snooze_minutes is None
+            else float(low_snooze_minutes)
+        )
     if alert is None:
+        data[SENSOR_KEY_ACTIVE_NOTIFICATION] = None
+        data[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] = {}
+        return
+    moment = now or datetime.now(timezone.utc)
+    tracker = last_alert_ts if isinstance(last_alert_ts, dict) else None
+    previous = tracker.get(direction) if tracker is not None else None
+    if not simulated_alert_is_due(moment, previous, snooze_minutes):
         data[SENSOR_KEY_ACTIVE_NOTIFICATION] = None
         data[SENSOR_KEY_ACTIVE_NOTIFICATION_ATTRS] = {}
         return
@@ -661,7 +880,14 @@ def _apply_limit_notification(
         "source": source,
         "glucose_mgdl": reading.mgdl,
         "limit_mgdl": limit,
+        "snooze_minutes": snooze_minutes,
     }
+    if tracker is not None:
+        note_alert_timestamp(
+            tracker,
+            direction,
+            recorded_alert_timestamp(reading.timestamp, moment),
+        )
 
 
 def _ensure_device_fields(data: dict, previous_data: dict | None) -> None:
