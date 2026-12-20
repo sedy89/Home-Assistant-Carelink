@@ -53,6 +53,9 @@ GLUCOSE_DELTA_MAX_AGE_MINUTES = 30
 # MiniMed Mobile re-posts the same glucose when only active insulin changes.
 # A bumped post_time inside this window is the same measurement, not a new one.
 PHONE_GLUCOSE_CYCLE_SECONDS = 270
+# Same-glucose IOB re-posts stay on the first-seen timestamp until a genuine
+# next 5-minute flat CGM reading can arrive. 330 s is 5.5 minutes.
+PHONE_IOB_REPOST_SECONDS = 330
 # Ignore a same-value prior this close when computing delta, so a 1-minute
 # IOB re-post does not hide the earlier distinct reading.
 GLUCOSE_DELTA_DUPLICATE_MAX_AGE = timedelta(minutes=3)
@@ -279,7 +282,7 @@ def is_iob_glucose_repost(
     timestamp: datetime,
     previous_mgdl: int | float | None,
     previous_first_seen: datetime | None,
-    cycle_seconds: int = PHONE_GLUCOSE_CYCLE_SECONDS,
+    cycle_seconds: int = PHONE_IOB_REPOST_SECONDS,
 ) -> bool:
     """True when the same glucose was re-posted before a new reading cycle."""
     if previous_mgdl is None or previous_first_seen is None:
@@ -343,8 +346,6 @@ def resolve_update(
             fallback=fallback,
             phone_state=phone_state,
             active_state=active_state,
-            high_limit=high_limit,
-            low_limit=low_limit,
             previous_readings=previous_readings or [],
             now=moment,
             cached_reading=cached_reading,
@@ -376,8 +377,6 @@ def resolve_update(
                 fallback=fallback,
                 phone_state=phone_state,
                 active_state=active_state,
-                high_limit=high_limit,
-                low_limit=low_limit,
                 previous_readings=previous_readings or [],
                 now=moment,
                 cached_reading=cached_reading,
@@ -487,21 +486,16 @@ def _apply_phone_reading(
     previous_phone_first_seen: datetime | None = None,
 ) -> dict:
     data = dict(base)
+    glucose_timestamp = _phone_glucose_timestamp(
+        reading, previous_phone_mgdl, previous_phone_first_seen
+    )
     data[SENSOR_KEY_LASTSG_MGDL] = reading.mgdl
     data[SENSOR_KEY_LASTSG_MMOL] = reading.mmol
     data[SENSOR_KEY_LASTSG_TREND] = reading.trend
-    data[SENSOR_KEY_LASTSG_TIMESTAMP] = reading.timestamp
+    data[SENSOR_KEY_LASTSG_TIMESTAMP] = glucose_timestamp
     data[SENSOR_KEY_UPDATE_TIMESTAMP] = reading.timestamp
-    delta_timestamp = reading.timestamp
-    if is_iob_glucose_repost(
-        reading.mgdl,
-        reading.timestamp,
-        previous_phone_mgdl,
-        previous_phone_first_seen,
-    ):
-        delta_timestamp = previous_phone_first_seen
     data[SENSOR_KEY_SG_DELTA] = _glucose_delta(
-        reading.mgdl, delta_timestamp, previous_readings
+        reading.mgdl, glucose_timestamp, previous_readings
     )
     if reading.active_insulin is None:
         data[SENSOR_KEY_ACTIVE_INSULIN] = None
@@ -524,8 +518,6 @@ def _maybe_hybrid_update(
     fallback: FallbackSettings,
     phone_state: Any,
     active_state: Any,
-    high_limit: float | None,
-    low_limit: float | None,
     previous_readings: list[tuple[datetime, float]],
     now: datetime,
     cached_reading: PhoneReading | None,
@@ -550,8 +542,6 @@ def _maybe_hybrid_update(
         carelink_data,
         reading,
         previous_readings=previous_readings,
-        high_limit=high_limit,
-        low_limit=low_limit,
         previous_phone_mgdl=previous_phone_mgdl,
         previous_phone_first_seen=previous_phone_first_seen,
     )
@@ -603,36 +593,43 @@ def _apply_hybrid_reading(
     reading: PhoneReading,
     *,
     previous_readings: list[tuple[datetime, float]],
-    high_limit: float | None,
-    low_limit: float | None,
     previous_phone_mgdl: int | float | None = None,
     previous_phone_first_seen: datetime | None = None,
 ) -> dict:
     """Copy CareLink fields and overlay live phone glucose, trend, and IOB."""
     data = dict(carelink_data)
+    glucose_timestamp = _phone_glucose_timestamp(
+        reading, previous_phone_mgdl, previous_phone_first_seen
+    )
     data[SENSOR_KEY_LASTSG_MGDL] = reading.mgdl
     data[SENSOR_KEY_LASTSG_MMOL] = reading.mmol
     data[SENSOR_KEY_LASTSG_TREND] = reading.trend
-    data[SENSOR_KEY_LASTSG_TIMESTAMP] = reading.timestamp
-    delta_timestamp = reading.timestamp
-    if is_iob_glucose_repost(
+    data[SENSOR_KEY_LASTSG_TIMESTAMP] = glucose_timestamp
+    data[SENSOR_KEY_SG_DELTA] = _glucose_delta(
+        reading.mgdl, glucose_timestamp, previous_readings
+    )
+    if reading.active_insulin is not None:
+        data[SENSOR_KEY_ACTIVE_INSULIN] = reading.active_insulin
+        data[SENSOR_KEY_ACTIVE_INSULIN_ATTRS] = {"last_update": reading.timestamp}
+    # CareLink is still healthy in hybrid mode. Keep its real notification
+    # state and never replace it with a simulated high/low alert.
+    return _stamp_source(data, DATA_SOURCE_PHONE_HYBRID)
+
+
+def _phone_glucose_timestamp(
+    reading: PhoneReading,
+    previous_phone_mgdl: int | float | None,
+    previous_phone_first_seen: datetime | None,
+) -> datetime:
+    """Keep the first-seen time when the same glucose is only an IOB re-post."""
+    if isinstance(previous_phone_first_seen, datetime) and is_iob_glucose_repost(
         reading.mgdl,
         reading.timestamp,
         previous_phone_mgdl,
         previous_phone_first_seen,
     ):
-        delta_timestamp = previous_phone_first_seen
-    data[SENSOR_KEY_SG_DELTA] = _glucose_delta(
-        reading.mgdl, delta_timestamp, previous_readings
-    )
-    if reading.active_insulin is not None:
-        data[SENSOR_KEY_ACTIVE_INSULIN] = reading.active_insulin
-        data[SENSOR_KEY_ACTIVE_INSULIN_ATTRS] = {"last_update": reading.timestamp}
-    if high_limit is not None or low_limit is not None:
-        _apply_limit_notification(
-            data, reading, high_limit, low_limit, DATA_SOURCE_PHONE_HYBRID
-        )
-    return _stamp_source(data, DATA_SOURCE_PHONE_HYBRID)
+        return previous_phone_first_seen
+    return reading.timestamp
 
 
 def _apply_limit_notification(

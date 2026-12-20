@@ -19,7 +19,7 @@ from homeassistant.helpers.update_coordinator import (
 from .api import CarelinkClient
 from .nightscout_uploader import NightscoutUploader
 from .phone_fallback import (
-    PHONE_GLUCOSE_CYCLE_SECONDS,
+    PHONE_IOB_REPOST_SECONDS,
     carelink_status,
     fallback_settings,
     is_iob_glucose_repost,
@@ -103,18 +103,9 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 _LOGGER = logging.getLogger(__name__)
 # Ignore active-insulin noise below a twentieth of a unit.
 _MIN_ESTIMATED_BOLUS_U = 0.05
-# Phone-fallback SGV uploads stay at least this far after a CareLink
-# Nightscout point. Pump readings arrive on a 5-minute cycle; 4 minutes
-# blocks stale notifications that would otherwise overwrite a fresher
-# CareLink point.
-_FALLBACK_SGV_MIN_SPACING_MS = 240 * 1000
-# After a phone-fallback SGV, an unchanged glucose value is an IOB re-post
-# until almost a full pump cycle has passed. 285 s keeps a 4:00 re-post
-# from consuming the slot that the real 5:00 reading needs.
-_FALLBACK_SGV_UNCHANGED_SPACING_MS = 285 * 1000
-# A changed fallback glucose may upload sooner so a real 5-minute reading
-# is not dropped after an IOB re-post. 60 s still filters notification bounce.
-_FALLBACK_SGV_CHANGED_SPACING_MS = 60 * 1000
+# An unchanged phone SGV is an IOB re-post until a genuine next 5-minute
+# flat CGM reading can arrive. 330 s is 5.5 minutes.
+_FALLBACK_SGV_UNCHANGED_SPACING_MS = PHONE_IOB_REPOST_SECONDS * 1000
 # Carry CareLink battery and reservoir into fallback device status only
 # while those values are younger than this.
 _FALLBACK_PUMP_LEVEL_MAX_AGE = timedelta(minutes=60)
@@ -237,7 +228,6 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._pending_timezone = None
         self._last_uploaded_sgv_ms = None
         self._last_uploaded_sgv_mgdl = None
-        self._last_uploaded_sgv_source = None
         self._last_iob = None
         self._last_phone_reading = None
         self._last_phone_glucose_mgdl = None
@@ -288,7 +278,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 and isinstance(timestamp, datetime)
             ):
                 age = timestamp - last_ts
-                if timedelta(0) < age < timedelta(seconds=PHONE_GLUCOSE_CYCLE_SECONDS):
+                if timedelta(0) < age < timedelta(seconds=PHONE_IOB_REPOST_SECONDS):
                     # IOB-only re-post: keep the first-seen timestamp.
                     return
         self._recent_glucose.append((timestamp, value))
@@ -324,6 +314,35 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._last_phone_glucose_mgdl = reading.mgdl
         self._last_phone_glucose_trend = reading.trend
         self._last_phone_glucose_first_seen = reading.timestamp
+
+    def _note_carelink_glucose(self, data: dict) -> None:
+        """Align the phone glucose tracker when CareLink delivers a newer reading."""
+        if not isinstance(data, dict):
+            return
+        if data.get(SENSOR_KEY_DATA_SOURCE) != DATA_SOURCE_CARELINK:
+            return
+        timestamp = data.get(SENSOR_KEY_LASTSG_TIMESTAMP)
+        glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
+        if not isinstance(timestamp, datetime) or glucose is None:
+            return
+        try:
+            mgdl = int(round(float(glucose)))
+        except (TypeError, ValueError):
+            return
+        previous = self._last_phone_glucose_first_seen
+        if isinstance(previous, datetime):
+            previous_utc = (
+                previous if previous.tzinfo else previous.replace(tzinfo=timezone.utc)
+            )
+            stamp = (
+                timestamp
+                if timestamp.tzinfo
+                else timestamp.replace(tzinfo=timezone.utc)
+            )
+            if stamp <= previous_utc:
+                return
+        self._last_phone_glucose_mgdl = mgdl
+        self._last_phone_glucose_first_seen = timestamp
 
     def _note_carelink_poll(self, carelink_data, carelink_failed, settings, now) -> None:
         """Count consecutive stale CareLink polls. Fresh CareLink resets it."""
@@ -510,6 +529,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
 
         self._note_fallback_episode(data, now)
         self._note_phone_glucose(self._last_phone_reading)
+        self._note_carelink_glucose(data)
         await self._async_publish_nightscout(data)
         self._log_source_change(data)
         self._remember_glucose(data)
@@ -574,7 +594,6 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             return
         if self._last_uploaded_sgv_ms is None or newest > self._last_uploaded_sgv_ms:
             self._last_uploaded_sgv_ms = newest
-            self._last_uploaded_sgv_source = DATA_SOURCE_CARELINK
             glucose = None
             if source != DATA_SOURCE_PHONE_HYBRID and isinstance(data, dict):
                 glucose = data.get(SENSOR_KEY_LASTSG_MGDL)
@@ -600,12 +619,12 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 self._last_uploaded_sgv_mgdl = None
 
     def _fallback_sgv_allowed(self, ts_ms: int, mgdl=None) -> bool:
-        """Allow a phone-fallback SGV after the source-specific spacing.
+        """Allow a phone SGV unless it is stale or an unchanged IOB re-post.
 
-        After a CareLink upload, 240 s still blocks a stale notification from
-        overwriting that point. After a fallback upload, an unchanged glucose
-        value waits 285 s so an IOB re-post cannot steal the next pump slot,
-        while a changed value may upload after 60 s.
+        A phone timestamp that is not newer than the last uploaded SGV is
+        never posted. The same mg/dL as that last upload waits 330 s so an
+        IOB-only re-post cannot land in Nightscout ahead of the real next
+        reading. A changed mg/dL uploads immediately.
         """
         last = self._last_uploaded_sgv_ms
         if last is None:
@@ -613,8 +632,6 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if ts_ms <= last:
             return False
         elapsed = ts_ms - last
-        if self._last_uploaded_sgv_source != DATA_SOURCE_PHONE_FALLBACK:
-            return elapsed >= _FALLBACK_SGV_MIN_SPACING_MS
         current = None
         previous = self._last_uploaded_sgv_mgdl
         try:
@@ -624,9 +641,10 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 previous = int(round(float(previous)))
         except (TypeError, ValueError):
             current = None
+            previous = None
         if current is not None and previous is not None and current == previous:
             return elapsed >= _FALLBACK_SGV_UNCHANGED_SPACING_MS
-        return elapsed >= _FALLBACK_SGV_CHANGED_SPACING_MS
+        return True
 
     async def _async_publish_nightscout(self, data: dict) -> None:
         """Upload after the CareLink / phone-fallback choice.
@@ -701,6 +719,12 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             ts_ms = _epoch_ms(stamp)
         except (OverflowError, OSError, ValueError):
             return
+        iob_stamp = stamp
+        insulin_attrs = data.get(SENSOR_KEY_ACTIVE_INSULIN_ATTRS)
+        if isinstance(insulin_attrs, dict):
+            insulin_updated = insulin_attrs.get("last_update")
+            if isinstance(insulin_updated, datetime):
+                iob_stamp = insulin_updated
 
         upload_sgv = self._fallback_sgv_allowed(ts_ms, glucose)
         new_iob = _non_negative_number(data.get(SENSOR_KEY_ACTIVE_INSULIN))
@@ -731,13 +755,13 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             treatment = None
             if bolus is not None:
                 treatment = self.uploader.build_fallback_bolus_entry(
-                    bolus, stamp, zone
+                    bolus, iob_stamp, zone
                 )
             device_status = None
             if send_iob:
                 battery, reservoir = self._fallback_pump_levels(now)
                 device_status = self.uploader.build_fallback_device_status(
-                    new_iob, stamp, zone, battery=battery, reservoir=reservoir
+                    new_iob, iob_stamp, zone, battery=battery, reservoir=reservoir
                 )
                 if device_status is None:
                     raise ValueError("phone fallback active insulin was not uploadable")
@@ -752,12 +776,6 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             return
         if upload_sgv:
             self._last_uploaded_sgv_ms = ts_ms
-            source = data.get(SENSOR_KEY_DATA_SOURCE)
-            self._last_uploaded_sgv_source = (
-                source
-                if source in {DATA_SOURCE_PHONE_FALLBACK, DATA_SOURCE_PHONE_HYBRID}
-                else DATA_SOURCE_PHONE_FALLBACK
-            )
             try:
                 self._last_uploaded_sgv_mgdl = int(round(float(glucose)))
             except (TypeError, ValueError):
