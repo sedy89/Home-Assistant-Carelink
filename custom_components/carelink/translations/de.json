@@ -26,7 +26,7 @@
       },
       "fallback": {
         "title": "Telefon-Benachrichtigung als Ersatz",
-        "description": "Optional. Wenn CareLink nicht erreichbar ist oder der Glukosewert älter als das Stale-Limit ist, kann eine MiniMed-Mobile-Statusbenachrichtigung der Android-Companion-App den aktuellen Zahlenwert liefern. Lassen Sie die Entität der letzten Benachrichtigung leer, um den Ersatz auszuschalten. Der Live-Hybrid-Modus ist standardmäßig aus und wird nur genutzt, wenn eine Telefon-Benachrichtigungsentität gesetzt ist.",
+        "description": "Optional. Wenn CareLink nicht erreichbar ist oder der Glukosewert älter als das Stale-Limit ist, kann eine MiniMed-Mobile-Statusbenachrichtigung der Android-Companion-App den aktuellen Zahlenwert liefern. Lassen Sie die Entität der letzten Benachrichtigung leer, um den Ersatz auszuschalten. Der Live-Hybrid-Modus ist standardmäßig aus und wird nur genutzt, wenn eine Telefon-Benachrichtigungsentität gesetzt ist. Simulierte Hoch- und Tief-Alarme im Telefon-Ersatz beachten die Snooze-Intervalle unten.",
         "data": {
           "phone_notification_entity": "Entität der letzten Telefon-Benachrichtigung",
           "phone_active_notifications_entity": "Entität der aktiven Benachrichtigungen",
@@ -34,6 +34,10 @@
           "fallback_high_limit_entity": "Entität oberes Glukose-Limit (mg/dL)",
           "fallback_low_limit_entity": "Entität unteres Glukose-Limit (mg/dL)",
           "fallback_simulate_entity": "Entität zum Simulieren eines CareLink-Ausfalls",
+          "fallback_high_snooze_entity": "Entität Snooze Hoch-Alarm (Minuten)",
+          "fallback_low_snooze_entity": "Entität Snooze Tief-Alarm (Minuten)",
+          "fallback_high_snooze_minutes": "Snooze Hoch-Alarm (Minuten)",
+          "fallback_low_snooze_minutes": "Snooze Tief-Alarm (Minuten)",
           "phone_hybrid_mode": "Live-Hybrid-Modus (neuere Handy-BZ-/IOB-Werte immer sofort mit CareLink kombinieren)"
         }
       }
@@ -43,7 +47,7 @@
     "step": {
       "init": {
         "title": "Telefon-Benachrichtigung als Ersatz",
-        "description": "Optional. Lassen Sie die Entität der letzten Benachrichtigung leer, um den Ersatz auszuschalten. Die Entität der aktiven Benachrichtigungen wird nur genutzt, wenn eine andere App die letzte Benachrichtigung überschreibt. Die Limit-Entitäten müssen eine Zahl in mg/dL liefern. Die Simulations-Entität ist ein input_boolean. Der Live-Hybrid-Modus ist standardmäßig aus und wird nur genutzt, wenn eine Telefon-Benachrichtigungsentität gesetzt ist.",
+        "description": "Optional. Lassen Sie die Entität der letzten Benachrichtigung leer, um den Ersatz auszuschalten. Die Entität der aktiven Benachrichtigungen wird nur genutzt, wenn eine andere App die letzte Benachrichtigung überschreibt. Die Limit-Entitäten müssen eine Zahl in mg/dL liefern und dürfen sensor, input_number oder number sein. Optionale Snooze-Entitäten liefern Minuten; sind sie leer oder ungültig, gelten die numerischen Snooze-Standardwerte. Ein Snooze von 0 wiederholt den simulierten Alarm bei jedem Abruf. Die Simulations-Entität ist ein input_boolean. Der Live-Hybrid-Modus ist standardmäßig aus und wird nur genutzt, wenn eine Telefon-Benachrichtigungsentität gesetzt ist.",
         "data": {
           "phone_notification_entity": "Entität der letzten Telefon-Benachrichtigung",
           "phone_active_notifications_entity": "Entität der aktiven Benachrichtigungen",
@@ -51,6 +55,10 @@
           "fallback_high_limit_entity": "Entität oberes Glukose-Limit (mg/dL)",
           "fallback_low_limit_entity": "Entität unteres Glukose-Limit (mg/dL)",
           "fallback_simulate_entity": "Entität zum Simulieren eines CareLink-Ausfalls",
+          "fallback_high_snooze_entity": "Entität Snooze Hoch-Alarm (Minuten)",
+          "fallback_low_snooze_entity": "Entität Snooze Tief-Alarm (Minuten)",
+          "fallback_high_snooze_minutes": "Snooze Hoch-Alarm (Minuten)",
+          "fallback_low_snooze_minutes": "Snooze Tief-Alarm (Minuten)",
           "phone_hybrid_mode": "Live-Hybrid-Modus (neuere Handy-BZ-/IOB-Werte immer sofort mit CareLink kombinieren)"
         }
       }

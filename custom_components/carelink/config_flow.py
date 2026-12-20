@@ -10,12 +10,17 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import selector
 
 from .api import CarelinkClient
 from .nightscout_uploader import NightscoutUploader
 from .const import (
     CONF_FALLBACK_HIGH_LIMIT_ENTITY,
+    CONF_FALLBACK_HIGH_SNOOZE_ENTITY,
+    CONF_FALLBACK_HIGH_SNOOZE_MINUTES,
     CONF_FALLBACK_LOW_LIMIT_ENTITY,
+    CONF_FALLBACK_LOW_SNOOZE_ENTITY,
+    CONF_FALLBACK_LOW_SNOOZE_MINUTES,
     CONF_FALLBACK_SIMULATE_ENTITY,
     CONF_FALLBACK_STALE_MINUTES,
     CONF_PHONE_ACTIVE_NOTIFICATIONS_ENTITY,
@@ -23,7 +28,13 @@ from .const import (
     CONF_PHONE_NOTIFICATION_ENTITY,
     DEFAULT_FALLBACK_STALE_MINUTES,
     DOMAIN,
+    FALLBACK_LIMIT_ENTITY_DOMAINS,
+    FALLBACK_SNOOZE_ENTITY_DOMAINS,
+    MAX_FALLBACK_HIGH_SNOOZE_MINUTES,
+    MAX_FALLBACK_LOW_SNOOZE_MINUTES,
     MAX_FALLBACK_STALE_MINUTES,
+    MIN_FALLBACK_HIGH_SNOOZE_MINUTES,
+    MIN_FALLBACK_LOW_SNOOZE_MINUTES,
     MIN_FALLBACK_STALE_MINUTES,
     SCAN_INTERVAL,
 )
@@ -49,8 +60,9 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 def build_fallback_schema(current: FallbackSettings | None = None) -> vol.Schema:
     """Schema for the optional phone-notification fallback settings.
 
-    Validators stay limited to types and voluptuous helpers. Home Assistant
-    cannot serialize a custom function into the options form.
+    Validators stay limited to types, voluptuous helpers, and Home Assistant
+    selectors. Home Assistant cannot serialize a custom function into the
+    options form.
     """
     current = current or fallback_settings({}, {})
     return vol.Schema(
@@ -73,15 +85,59 @@ def build_fallback_schema(current: FallbackSettings | None = None) -> vol.Schema
             vol.Optional(
                 CONF_FALLBACK_HIGH_LIMIT_ENTITY,
                 default=current.high_limit_entity,
-            ): str,
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain=list(FALLBACK_LIMIT_ENTITY_DOMAINS)
+                )
+            ),
             vol.Optional(
                 CONF_FALLBACK_LOW_LIMIT_ENTITY,
                 default=current.low_limit_entity,
-            ): str,
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain=list(FALLBACK_LIMIT_ENTITY_DOMAINS)
+                )
+            ),
             vol.Optional(
                 CONF_FALLBACK_SIMULATE_ENTITY,
                 default=current.simulate_entity,
             ): str,
+            vol.Optional(
+                CONF_FALLBACK_HIGH_SNOOZE_ENTITY,
+                default=current.high_snooze_entity,
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain=list(FALLBACK_SNOOZE_ENTITY_DOMAINS)
+                )
+            ),
+            vol.Optional(
+                CONF_FALLBACK_LOW_SNOOZE_ENTITY,
+                default=current.low_snooze_entity,
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain=list(FALLBACK_SNOOZE_ENTITY_DOMAINS)
+                )
+            ),
+            vol.Optional(
+                CONF_FALLBACK_HIGH_SNOOZE_MINUTES,
+                default=current.high_snooze_minutes,
+            ): vol.All(
+                vol.Coerce(int),
+                vol.Range(
+                    min=MIN_FALLBACK_HIGH_SNOOZE_MINUTES,
+                    max=MAX_FALLBACK_HIGH_SNOOZE_MINUTES,
+                ),
+            ),
+            vol.Optional(
+                CONF_FALLBACK_LOW_SNOOZE_MINUTES,
+                default=current.low_snooze_minutes,
+            ): vol.All(
+                vol.Coerce(int),
+                vol.Range(
+                    min=MIN_FALLBACK_LOW_SNOOZE_MINUTES,
+                    max=MAX_FALLBACK_LOW_SNOOZE_MINUTES,
+                ),
+            ),
             vol.Optional(
                 CONF_PHONE_HYBRID_MODE,
                 default=current.phone_hybrid_mode,

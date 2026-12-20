@@ -29,11 +29,14 @@ from .nightscout_uploader import NightscoutUploader
 from .phone_fallback import (
     PHONE_IOB_REPOST_SECONDS,
     carelink_status,
+    empty_last_alert_tracker,
     fallback_settings,
     is_iob_glucose_repost,
     is_on_state,
+    note_carelink_glucose_alerts,
     parse_limit,
     read_phone_reading,
+    resolve_snooze_minutes,
     resolve_update,
 )
 
@@ -248,6 +251,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._carelink_pump_levels_at = None
         self._carelink_glucose_history: list[tuple[int, int]] = []
         self._phone_glucose_history: list[tuple[int, int]] = []
+        self._last_alert_ts = empty_last_alert_tracker()
 
         if UPLOADER in hass.data[DOMAIN][entry.entry_id]:
             self.uploader = hass.data[DOMAIN][entry.entry_id][UPLOADER]
@@ -495,6 +499,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         now = datetime.now(timezone.utc)
         self._cache_phone_reading(settings, now)
         self._note_carelink_poll(carelink_data, carelink_failed, settings, now)
+        if not carelink_failed and isinstance(carelink_data, dict):
+            note_carelink_glucose_alerts(self._last_alert_ts, carelink_data)
         if (
             not carelink_failed
             and isinstance(carelink_data, dict)
@@ -526,6 +532,15 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                 previous_phone_first_seen=self._last_phone_glucose_first_seen,
                 consecutive_stale_polls=self._consecutive_stale_carelink_polls,
                 already_in_fallback=self._already_in_fallback(),
+                high_snooze_minutes=resolve_snooze_minutes(
+                    self._entity_state_value(settings.high_snooze_entity),
+                    settings.high_snooze_minutes,
+                ),
+                low_snooze_minutes=resolve_snooze_minutes(
+                    self._entity_state_value(settings.low_snooze_entity),
+                    settings.low_snooze_minutes,
+                ),
+                last_alert_ts=self._last_alert_ts,
             )
         except Exception:
             _LOGGER.debug("Phone notification fallback could not be applied", exc_info=True)

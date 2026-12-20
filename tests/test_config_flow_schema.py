@@ -26,6 +26,25 @@ def _install_import_stubs() -> None:
     core = _module("homeassistant.core")
     data_entry_flow = _module("homeassistant.data_entry_flow")
     exceptions = _module("homeassistant.exceptions")
+    helpers = _module("homeassistant.helpers")
+    selector = _module("homeassistant.helpers.selector")
+
+    class EntitySelectorConfig(dict):
+        def __init__(self, config=None, **kwargs):
+            data = dict(config or {})
+            data.update(kwargs)
+            super().__init__(data)
+
+    class EntitySelector:
+        def __init__(self, config=None):
+            self.config = config or {}
+
+        def __call__(self, value):
+            return value
+
+    selector.EntitySelector = EntitySelector
+    selector.EntitySelectorConfig = EntitySelectorConfig
+    helpers.selector = selector
 
     class ConfigFlow:
         def __init_subclass__(cls, domain=None, **kwargs):
@@ -109,10 +128,43 @@ def test_config_and_options_schemas_are_serializable():
                 high_limit_entity="input_number.high_glucose_limit",
                 low_limit_entity="input_number.low_glucose_limit",
                 simulate_entity="input_boolean.simulate_carelink_outage",
+                high_snooze_entity="input_number.high_alert_snooze",
+                low_snooze_entity="sensor.low_alert_snooze",
+                high_snooze_minutes=40,
+                low_snooze_minutes=15,
                 phone_hybrid_mode=False,
             )
         )
     )
+
+
+def test_fallback_schema_includes_limit_and_snooze_selectors():
+    schema = build_fallback_schema()
+    domains = {}
+    defaults = {}
+    for marker in schema.schema:
+        key = str(getattr(marker, "schema", marker))
+        validator = schema.schema[marker]
+        config = getattr(validator, "config", None)
+        if isinstance(config, dict) and "domain" in config:
+            domains[key] = list(config["domain"])
+        if hasattr(marker, "default"):
+            defaults[key] = marker.default()
+    assert domains["fallback_high_limit_entity"] == ["sensor", "input_number", "number"]
+    assert domains["fallback_low_limit_entity"] == ["sensor", "input_number", "number"]
+    assert domains["fallback_high_snooze_entity"] == ["input_number", "number", "sensor"]
+    assert domains["fallback_low_snooze_entity"] == ["input_number", "number", "sensor"]
+    assert defaults["fallback_high_snooze_minutes"] == 40
+    assert defaults["fallback_low_snooze_minutes"] == 15
+    zero = build_fallback_schema(
+        FallbackSettings(high_snooze_minutes=0, low_snooze_minutes=0)
+    )
+    for marker in zero.schema:
+        key = str(getattr(marker, "schema", marker))
+        if key == "fallback_high_snooze_minutes":
+            assert marker.default() == 0
+        if key == "fallback_low_snooze_minutes":
+            assert marker.default() == 0
 
 
 def test_fallback_schema_includes_hybrid_toggle_defaulting_off():

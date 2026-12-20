@@ -34,6 +34,10 @@
           "fallback_high_limit_entity": "Entiteit hoge glucoselimiet (mg/dL)",
           "fallback_low_limit_entity": "Entiteit lage glucoselimiet (mg/dL)",
           "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren",
+          "fallback_high_snooze_entity": "Entiteit snooze hoog alarm (minuten)",
+          "fallback_low_snooze_entity": "Entiteit snooze laag alarm (minuten)",
+          "fallback_high_snooze_minutes": "Snooze hoog alarm (minuten)",
+          "fallback_low_snooze_minutes": "Snooze laag alarm (minuten)",
           "phone_hybrid_mode": "Live hybride modus (nieuwere telefoonglucose/IOB altijd direct combineren met CareLink)"
         }
       }
@@ -51,6 +55,10 @@
           "fallback_high_limit_entity": "Entiteit hoge glucoselimiet (mg/dL)",
           "fallback_low_limit_entity": "Entiteit lage glucoselimiet (mg/dL)",
           "fallback_simulate_entity": "Entiteit om een CareLink-storing te simuleren",
+          "fallback_high_snooze_entity": "Entiteit snooze hoog alarm (minuten)",
+          "fallback_low_snooze_entity": "Entiteit snooze laag alarm (minuten)",
+          "fallback_high_snooze_minutes": "Snooze hoog alarm (minuten)",
+          "fallback_low_snooze_minutes": "Snooze laag alarm (minuten)",
           "phone_hybrid_mode": "Live hybride modus (nieuwere telefoonglucose/IOB altijd direct combineren met CareLink)"
         }
       }
