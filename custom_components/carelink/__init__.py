@@ -35,9 +35,15 @@ from .phone_fallback import (
     is_on_state,
     note_carelink_glucose_alerts,
     parse_limit,
+    phone_notification_is_unparseable,
+    phone_reading_is_settled,
     read_phone_reading,
     resolve_snooze_minutes,
     resolve_update,
+)
+from .pump_levels import (
+    apply_disconnected_pump_level_guard,
+    empty_pump_level_cache,
 )
 
 from .const import (
@@ -252,6 +258,8 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         self._carelink_glucose_history: list[tuple[int, int]] = []
         self._phone_glucose_history: list[tuple[int, int]] = []
         self._last_alert_ts = empty_last_alert_tracker()
+        self._phone_awaiting_settle = False
+        self._last_valid_pump_levels = empty_pump_level_cache()
 
         if UPLOADER in hass.data[DOMAIN][entry.entry_id]:
             self.uploader = hass.data[DOMAIN][entry.entry_id][UPLOADER]
@@ -299,6 +307,29 @@ class CarelinkCoordinator(DataUpdateCoordinator):
         if len(self._recent_glucose) > 5:
             self._recent_glucose = self._recent_glucose[-5:]
 
+    def _note_phone_reconnect_state(self, settings, now: datetime) -> None:
+        """Track disconnects and clear the settle window after a stable reading."""
+        if not settings.enabled:
+            self._phone_awaiting_settle = False
+            return
+        phone_state = self._entity_state(settings.phone_notification_entity)
+        active_state = self._entity_state(settings.phone_active_notifications_entity)
+        if phone_notification_is_unparseable(phone_state, active_state):
+            self._phone_awaiting_settle = True
+            return
+        if not self._phone_awaiting_settle:
+            return
+        live = read_phone_reading(
+            phone_state,
+            active_state,
+            settings.stale_minutes,
+            now,
+            cached=None,
+            awaiting_settle=False,
+        )
+        if live is not None and phone_reading_is_settled(live, now):
+            self._phone_awaiting_settle = False
+
     def _cache_phone_reading(self, settings, now: datetime) -> None:
         """Keep the newest fresh phone reading, including across empty notifications."""
         if not settings.enabled:
@@ -309,6 +340,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             settings.stale_minutes,
             now,
             cached=self._last_phone_reading,
+            awaiting_settle=self._phone_awaiting_settle,
         )
         if reading is not None:
             self._last_phone_reading = reading
@@ -497,6 +529,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             previous_data = None
 
         now = datetime.now(timezone.utc)
+        self._note_phone_reconnect_state(settings, now)
         self._cache_phone_reading(settings, now)
         self._note_carelink_poll(carelink_data, carelink_failed, settings, now)
         if not carelink_failed and isinstance(carelink_data, dict):
@@ -541,6 +574,7 @@ class CarelinkCoordinator(DataUpdateCoordinator):
                     settings.low_snooze_minutes,
                 ),
                 last_alert_ts=self._last_alert_ts,
+                phone_awaiting_settle=self._phone_awaiting_settle,
             )
         except Exception:
             _LOGGER.debug("Phone notification fallback could not be applied", exc_info=True)
@@ -1181,6 +1215,10 @@ class CarelinkCoordinator(DataUpdateCoordinator):
             data[SENSOR_KEY_MEDICAL_DEVICE_SYSTEM_ID] = recent_data[
                 "medicalDeviceInformation"
             ].setdefault("systemId", UNAVAILABLE)
+
+        data, self._last_valid_pump_levels = apply_disconnected_pump_level_guard(
+            data, recent_data, self._last_valid_pump_levels
+        )
 
         _LOGGER.debug("_async_update_data: %s", data)
 

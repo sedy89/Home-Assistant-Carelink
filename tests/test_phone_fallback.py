@@ -42,6 +42,7 @@ from custom_components.carelink.phone_fallback import (
     FallbackSettings,
     PhoneReading,
     classify_glucose_alert,
+    classify_phone_status,
     clean_fallback_options,
     empty_last_alert_tracker,
     fallback_settings,
@@ -49,6 +50,8 @@ from custom_components.carelink.phone_fallback import (
     note_carelink_glucose_alerts,
     parse_limit,
     parse_snooze_minutes,
+    phone_notification_is_unparseable,
+    phone_reading_is_settled,
     read_phone_reading,
     resolve_snooze_minutes,
     resolve_update,
@@ -151,6 +154,7 @@ def _resolve(carelink_data, phone, **overrides):
         high_snooze_minutes=overrides.pop("high_snooze_minutes", None),
         low_snooze_minutes=overrides.pop("low_snooze_minutes", None),
         last_alert_ts=overrides.pop("last_alert_ts", None),
+        phone_awaiting_settle=overrides.pop("phone_awaiting_settle", False),
     )
 
 
@@ -1333,3 +1337,149 @@ def test_hybrid_still_never_fires_simulated_alerts_with_snooze_tracker():
     )
     assert tracker["high"] is None
     assert tracker["low"] is None
+
+
+def test_unparseable_minimed_status_is_detected():
+    disconnected = _phone("--- mg/dL", "Reconnecting to pump…")
+    connecting = _phone("Connecting")
+    valid = _phone("↑ 142 mg/dL")
+    other_app = _phone("Hello", package="com.whatsapp", channel="messages")
+
+    assert classify_phone_status(disconnected) == "unparseable"
+    assert phone_notification_is_unparseable(connecting) is True
+    assert classify_phone_status(valid) == "valid"
+    assert classify_phone_status(other_app) == "absent"
+    assert phone_notification_is_unparseable(other_app) is False
+
+
+def test_reconnect_settle_skips_fresh_cached_notification():
+    reconnect_at = NOW - timedelta(seconds=10)
+    previous = PhoneReading(
+        mgdl=120,
+        mmol=round(120 * MGDL_TO_MMOL, 2),
+        trend="NONE",
+        active_insulin=1.0,
+        timestamp=NOW - timedelta(minutes=6),
+    )
+    skipped = read_phone_reading(
+        _phone("120 mg/dL", when=reconnect_at),
+        None,
+        STALE_MINUTES,
+        NOW,
+        cached=previous,
+        awaiting_settle=True,
+    )
+    accepted = read_phone_reading(
+        _phone("118 mg/dL", when=NOW - timedelta(seconds=25)),
+        None,
+        STALE_MINUTES,
+        NOW,
+        cached=previous,
+        awaiting_settle=True,
+    )
+
+    assert skipped is not None and skipped.mgdl == 120
+    assert skipped.timestamp == previous.timestamp
+    assert accepted is not None and accepted.mgdl == 118
+    assert phone_reading_is_settled(accepted, NOW) is True
+    assert phone_reading_is_settled(
+        PhoneReading(120, 6.66, "NONE", 1.0, reconnect_at), NOW
+    ) is False
+
+
+def test_reconnect_settle_accepts_same_glucose_after_window():
+    settled_at = NOW - timedelta(seconds=25)
+    result = _resolve(
+        None,
+        _phone("120 mg/dL", when=settled_at),
+        carelink_failed=True,
+        phone_awaiting_settle=True,
+        previous_phone_mgdl=120,
+        previous_phone_first_seen=NOW - timedelta(minutes=8),
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == settled_at
+
+
+def test_reconnect_settle_does_not_publish_unsettled_reading_as_new():
+    previous = PhoneReading(
+        mgdl=120,
+        mmol=round(120 * MGDL_TO_MMOL, 2),
+        trend="NONE",
+        active_insulin=1.0,
+        timestamp=NOW - timedelta(minutes=6),
+    )
+    result = _resolve(
+        None,
+        _phone("120 mg/dL", when=NOW - timedelta(seconds=8)),
+        carelink_failed=True,
+        phone_awaiting_settle=True,
+        cached_reading=previous,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == previous.timestamp
+
+
+def test_normal_phone_update_is_not_delayed_without_disconnect():
+    fresh = NOW - timedelta(seconds=8)
+    result = _resolve(
+        None,
+        _phone("↓ 118 mg/dL", when=fresh),
+        carelink_failed=True,
+        phone_awaiting_settle=False,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_FALLBACK
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 118
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == fresh
+
+
+def test_hybrid_reconnect_settle_keeps_carelink_until_phone_reading_settles():
+    carelink_at = NOW - timedelta(minutes=6)
+    unsettled = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↓ 105 mg/dL", when=NOW - timedelta(seconds=9)),
+        fallback=_hybrid(),
+        phone_awaiting_settle=True,
+    )
+    settled_at = NOW - timedelta(seconds=25)
+    settled = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↓ 105 mg/dL", when=settled_at),
+        fallback=_hybrid(),
+        phone_awaiting_settle=True,
+    )
+    continuous = _resolve(
+        _carelink(120, carelink_at),
+        _phone("↓ 105 mg/dL", when=NOW - timedelta(seconds=9)),
+        fallback=_hybrid(),
+        phone_awaiting_settle=False,
+    )
+
+    assert unsettled[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_CARELINK
+    assert unsettled[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert settled[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert settled[SENSOR_KEY_LASTSG_MGDL] == 105
+    assert settled[SENSOR_KEY_LASTSG_TIMESTAMP] == settled_at
+    assert continuous[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert continuous[SENSOR_KEY_LASTSG_MGDL] == 105
+
+
+def test_hybrid_same_glucose_is_accepted_after_reconnect_settle():
+    carelink_at = NOW - timedelta(minutes=8)
+    settled_at = NOW - timedelta(seconds=30)
+    result = _resolve(
+        _carelink(120, carelink_at),
+        _phone("120 mg/dL", "Active Insulin 1.1 U", when=settled_at),
+        fallback=_hybrid(),
+        phone_awaiting_settle=True,
+    )
+
+    assert result[SENSOR_KEY_DATA_SOURCE] == DATA_SOURCE_PHONE_HYBRID
+    assert result[SENSOR_KEY_LASTSG_MGDL] == 120
+    assert result[SENSOR_KEY_LASTSG_TIMESTAMP] == settled_at
+    assert result[SENSOR_KEY_ACTIVE_INSULIN] == 1.1

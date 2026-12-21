@@ -76,6 +76,12 @@ STALE_CARELINK_POLLS_BEFORE_FALLBACK = 2
 # Same-glucose hybrid merge waits until CareLink lastSG is at least this old,
 # so an IOB-only phone re-post cannot replace a still-current CareLink reading.
 HYBRID_SAME_GLUCOSE_MIN_CARELINK_AGE = timedelta(minutes=7)
+# After Bluetooth reconnects, Android may re-post the cached pre-disconnect
+# notification with a fresh post_time about 10 seconds before the real
+# updated reading arrives. Ignore that first valid reading until it is at
+# least this old. Continuous updates that were never disconnected are not
+# delayed.
+PHONE_RECONNECT_SETTLE_SECONDS = 25
 
 SIMULATED_HIGH_ALERT = "Simulated high glucose alert"
 SIMULATED_LOW_ALERT = "Simulated low glucose alert"
@@ -396,12 +402,45 @@ def newest_phone_reading(
     return max(valid, key=lambda item: _as_utc(item.timestamp))
 
 
+def classify_phone_status(phone_state: Any, active_state: Any = None) -> str:
+    """Classify the phone notification as ``valid``, ``unparseable``, or ``absent``.
+
+    Freshness is ignored here. A MiniMed status notification with no numeric
+    glucose (``---``, connecting, reconnecting, updating) is unparseable even
+    when a cached reading still exists.
+    """
+    primary = _classify_sensor_state(phone_state)
+    if primary != "absent":
+        return primary
+    return _classify_active_notifications(active_state)
+
+
+def phone_notification_is_unparseable(
+    phone_state: Any, active_state: Any = None
+) -> bool:
+    """True when a MiniMed status notification is present without valid glucose."""
+    return classify_phone_status(phone_state, active_state) == "unparseable"
+
+
+def phone_reading_is_settled(
+    reading: PhoneReading | None,
+    now: datetime,
+    settle_seconds: int = PHONE_RECONNECT_SETTLE_SECONDS,
+) -> bool:
+    """True when a phone reading is old enough to trust after a reconnect."""
+    if reading is None or not isinstance(reading.timestamp, datetime):
+        return False
+    age = _as_utc(now) - _as_utc(reading.timestamp)
+    return age >= timedelta(seconds=settle_seconds)
+
+
 def read_phone_reading(
     phone_state: Any,
     active_state: Any,
     stale_minutes: int,
     now: datetime,
     cached: PhoneReading | None = None,
+    awaiting_settle: bool = False,
 ) -> PhoneReading | None:
     """Return a fresh MiniMed status reading from the phone sensors.
 
@@ -410,6 +449,10 @@ def read_phone_reading(
     reading is kept when it is newer than that parse and still fresh, so a
     transient empty notification cannot fall back to a stale active-count
     snapshot.
+
+    After a disconnected or unparseable notification, a newly arrived reading
+    whose timestamp is younger than ``PHONE_RECONNECT_SETTLE_SECONDS`` is
+    ignored on this poll. The previously cached reading may still be used.
     """
     primary = _reading_from_sensor_state(phone_state, stale_minutes, now)
     parsed = (
@@ -417,6 +460,12 @@ def read_phone_reading(
         if primary is not None
         else _reading_from_active_notifications(active_state, stale_minutes, now)
     )
+    if (
+        awaiting_settle
+        and parsed is not None
+        and not phone_reading_is_settled(parsed, now)
+    ):
+        parsed = None
     return newest_phone_reading(
         parsed, cached, stale_minutes=stale_minutes, now=now
     )
@@ -470,6 +519,7 @@ def resolve_update(
     high_snooze_minutes: float | None = None,
     low_snooze_minutes: float | None = None,
     last_alert_ts: dict[str, datetime | None] | None = None,
+    phone_awaiting_settle: bool = False,
 ) -> dict | None:
     """Choose CareLink data or a phone fallback payload.
 
@@ -499,6 +549,7 @@ def resolve_update(
             cached_reading=cached_reading,
             previous_phone_mgdl=previous_phone_mgdl,
             previous_phone_first_seen=previous_phone_first_seen,
+            phone_awaiting_settle=phone_awaiting_settle,
         )
         if hybrid is not None:
             return hybrid
@@ -530,6 +581,7 @@ def resolve_update(
                 cached_reading=cached_reading,
                 previous_phone_mgdl=previous_phone_mgdl,
                 previous_phone_first_seen=previous_phone_first_seen,
+                phone_awaiting_settle=phone_awaiting_settle,
             )
             if hybrid is not None:
                 return hybrid
@@ -542,6 +594,7 @@ def resolve_update(
             fallback.stale_minutes,
             moment,
             cached=cached_reading,
+            awaiting_settle=phone_awaiting_settle,
         )
         if reading is not None:
             base: dict[str, Any] = {}
@@ -716,6 +769,7 @@ def _maybe_hybrid_update(
     cached_reading: PhoneReading | None,
     previous_phone_mgdl: int | float | None,
     previous_phone_first_seen: datetime | None,
+    phone_awaiting_settle: bool = False,
 ) -> dict | None:
     """Overlay a genuinely newer phone reading onto fresh CareLink data."""
     if not fallback.hybrid_enabled:
@@ -726,6 +780,7 @@ def _maybe_hybrid_update(
         fallback.stale_minutes,
         now,
         cached=cached_reading,
+        awaiting_settle=phone_awaiting_settle,
     )
     if reading is None or not phone_reading_is_newer_than_carelink(
         reading, carelink_data, now
@@ -937,6 +992,74 @@ def _glucose_delta(
             return float(current_mgdl) - prev_value
         return None
     return None
+
+
+def _classify_sensor_state(state: Any) -> str:
+    if state is None:
+        return "absent"
+    attributes = _attributes(state)
+    return _classify_notification(
+        package=_first(attributes, ("package", "android.package")),
+        title=_first(attributes, ("android.title", "title")),
+        text=_first(attributes, ("android.text", "text", "android.bigText")),
+        sensor_state=getattr(state, "state", None),
+        channel=_first(attributes, ("channel_id", "android.channel_id")),
+        is_ongoing=_as_optional_bool(_first(attributes, ("is_ongoing",))),
+    )
+
+
+def _classify_active_notifications(state: Any) -> str:
+    if state is None:
+        return "absent"
+    saw_unparseable = False
+    for item in _iter_active_notifications(_attributes(state)):
+        ongoing = item.get("is_ongoing") if "is_ongoing" in item else None
+        classified = _classify_notification(
+            package=item.get("package") or item.get("android.package"),
+            title=item.get("android.title") or item.get("title"),
+            text=item.get("android.text") or item.get("text") or item.get("android.bigText"),
+            sensor_state=item.get("state"),
+            channel=item.get("channel_id") or item.get("android.channel_id"),
+            is_ongoing=_as_optional_bool(ongoing),
+        )
+        if classified == "valid":
+            return "valid"
+        if classified == "unparseable":
+            saw_unparseable = True
+    return "unparseable" if saw_unparseable else "absent"
+
+
+def _classify_notification(
+    *,
+    package: Any,
+    title: Any,
+    text: Any,
+    sensor_state: Any,
+    channel: Any,
+    is_ongoing: bool | None,
+) -> str:
+    package_text = package if isinstance(package, str) else ""
+    if not package_text.lower().startswith(MINIMED_PACKAGE_PREFIX):
+        return "absent"
+    channel_text = channel if isinstance(channel, str) else ""
+    if not _is_status_notification(channel_text, is_ongoing):
+        return "absent"
+
+    title_text = _as_text(title)
+    body_text = _as_text(text)
+    state_text = _as_text(sensor_state)
+    glucose = _extract_glucose(title_text, body_text, state_text)
+    if glucose is None:
+        return "unparseable"
+    value, unit, _trend = glucose
+    if unit == "mgdl":
+        mgdl = int(round(value))
+    else:
+        mmol = round(value, 2)
+        mgdl = int(round(mmol / MGDL_TO_MMOL))
+    if mgdl < 1 or mgdl > 600:
+        return "unparseable"
+    return "valid"
 
 
 def _reading_from_sensor_state(
