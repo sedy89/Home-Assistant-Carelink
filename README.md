@@ -192,7 +192,7 @@ series:
 
 ### Nightscout
 To use the Nightscout uploader, it is mandatory to provide the Nightscout URL and the Nightscout API secret.
-The Nightscout uploader can upload all SG data and add Treatments with the amount of carbs and insulin.
+The Nightscout uploader can upload all SG data and add Treatments with the amount of carbs and insulin. Recommended bolus-wizard meals stay `Meal` treatments. SmartGuard auto-corrections stay `Correction Bolus` treatments. Manual boluses, recommended boluses without a matching meal marker, completed square or dual boluses, unpaired carb entries, and successful calibrations are uploaded as well. Incomplete boluses and zero-unit entries are skipped. After this support is installed, those newly covered treatments are uploaded from that point forward and are not written back from the CareLink history window.
 
 Active insulin (IOB) reported by the pump is uploaded natively in `/api/v1/devicestatus` under `pump.iob.bolusiob` (rounded to 2 decimals) with a UTC `created_at` timestamp. Nightscout's `iob` plugin displays the pump's active insulin directly. CareLink pump-local times are converted to UTC before upload.
 
@@ -222,6 +222,9 @@ A CareLink response of `null` or `{}` uploads nothing: no device status and no e
 - Basal
 - Bolus
 - AutoBolus
+- Manual bolus
+- Carb entries
+- Calibration BG checks
 - Alarms
 - Alerts
 - Messages
