@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import os
 
 import httpx
 
@@ -15,6 +16,10 @@ NS_USER_AGENT= "Home Assistant Carelink"
 ESTIMATED_BOLUS_NOTE = (
     "Estimated bolus from active insulin increase (phone fallback)"
 )
+# Newly supported treatments are uploaded only after this cutoff so a CareLink
+# history window is not written back into Nightscout on upgrade.
+_FUTURE_CUTOFF_FILENAME = "carelink_ns_future_treatments_{entry_id}.json"
+_COMBO_BOLUS_TYPES = {"SQUARE", "EXTENDED", "DUAL", "MULTIWAVE"}
 # MiniMed status arrows use one mark per step. Nightscout direction names
 # follow that same count. No arrow is a flat reading.
 _FALLBACK_DIRECTIONS = {
@@ -44,13 +49,21 @@ class NightscoutUploader:
     def __init__(
         self,
         nightscout_url,
-        nightscout_secret
+        nightscout_secret,
+        config_path=None,
+        entry_id=None,
     ):
 
         # Nightscout info
         self.__nightscout_url = nightscout_url.lower().rstrip('/')
         self.__hashedSecret = hashlib.sha1(nightscout_secret.encode('utf-8')).hexdigest()
         self.__is_reachable=False
+        self._future_cutoff_ms = None
+        self._future_cutoff_path = None
+        if config_path and entry_id:
+            self._future_cutoff_path = os.path.join(
+                config_path, _FUTURE_CUTOFF_FILENAME.format(entry_id=entry_id)
+            )
 
         self._async_client = None
         self.__common_headers = {
@@ -196,6 +209,21 @@ class NightscoutUploader:
             self.__nightscout_url, data, "treatments"
         )
 
+    async def __setAdditionalTreatments(self, rawdata, tz):
+        printdbg("__setAdditionalTreatments()")
+        try:
+            data = [
+                entry
+                for entry in self.__getAdditionalTreatments(rawdata, tz)
+                if self._future_treatment(entry, self._future_cutoff_ms)
+            ]
+        except Exception as error:
+            printdbg(f"__setAdditionalTreatments() exeption: {error}")
+            data = []
+        return await self.__set_data(
+            self.__nightscout_url, data, "treatments"
+        )
+
     async def __setAlarms(self, rawdata, tz):
         printdbg("__setAlarms()")
         try:
@@ -328,6 +356,12 @@ class NightscoutUploader:
     def __getAutoBolusEntries(self, raw, tz):
         result = list()
         for corr in raw:
+            values = self._marker_values(corr)
+            if not self._marker_completed(values):
+                continue
+            insulin = self._positive_amount(values.get("deliveredFastAmount"))
+            if insulin is None:
+                continue
             date, date_string=self.__getDataStringFromIso(corr["timestamp"], tz)
             result.append(dict(
                 device=NS_USER_AGENT,
@@ -335,7 +369,7 @@ class NightscoutUploader:
                 enteredBy=NS_USER_AGENT,
                 created_at=date_string,
                 eventType="Correction Bolus",
-                insulin=corr["data"]["dataValues"]["deliveredFastAmount"],
+                insulin=values.get("deliveredFastAmount"),
                 ))
         return result
 
@@ -353,6 +387,259 @@ class NightscoutUploader:
                 insulin=info["insulin"],
                 ))
         return result
+
+    def _marker_values(self, marker):
+        """Return CareLink marker dataValues, or an empty dict."""
+        if not isinstance(marker, dict):
+            return {}
+        data = marker.get("data")
+        if not isinstance(data, dict):
+            return {}
+        values = data.get("dataValues")
+        return values if isinstance(values, dict) else {}
+
+    def _marker_completed(self, values):
+        """False only when CareLink reports the bolus as unfinished."""
+        completed = values.get("completed")
+        if completed is False:
+            return False
+        if isinstance(completed, str) and completed.strip().lower() == "false":
+            return False
+        return True
+
+    def _positive_amount(self, value):
+        """Return a finite amount greater than zero, or None."""
+        number = self.__numeric(value, minimum=0)
+        if number is None or number <= 0:
+            return None
+        return number
+
+    def _delivered_insulin(self, values):
+        """Delivered fast plus extended units, or None when nothing was given."""
+        fast = self.__numeric(
+            values.get("deliveredFastAmount"), minimum=0
+        ) or 0.0
+        extended = self.__numeric(
+            values.get("deliveredExtendedAmount"), minimum=0
+        ) or 0.0
+        total = round(fast + extended, 3)
+        if total <= 0:
+            return None
+        return total
+
+    def _bolus_duration_minutes(self, values):
+        for key in ("effectiveDuration", "programmedDuration"):
+            duration = self.__numeric(values.get(key), minimum=0)
+            if duration is not None and duration > 0:
+                return duration
+        return None
+
+    def _is_combo_bolus(self, values):
+        bolus_type = str(values.get("bolusType") or "").strip().upper()
+        if bolus_type in _COMBO_BOLUS_TYPES:
+            return True
+        extended = self.__numeric(
+            values.get("deliveredExtendedAmount"), minimum=0
+        ) or 0.0
+        programmed = self.__numeric(
+            values.get("programmedExtendedAmount"), minimum=0
+        ) or 0.0
+        return extended > 0 or programmed > 0
+
+    def _meal_carbs_by_timestamp(self, markers):
+        meals = {}
+        if not isinstance(markers, list):
+            return meals
+        for marker in markers:
+            if not isinstance(marker, dict) or marker.get("type") != "MEAL":
+                continue
+            timestamp = marker.get("timestamp")
+            carbs = self._positive_amount(self._marker_values(marker).get("amount"))
+            if timestamp and carbs is not None:
+                meals[timestamp] = carbs
+        return meals
+
+    def _existing_meal_timestamps(self, markers):
+        """Timestamps already uploaded by the recommended meal-bolus path."""
+        claimed = set()
+        meals = self._meal_carbs_by_timestamp(markers)
+        if not isinstance(markers, list):
+            return claimed
+        for marker in markers:
+            if not isinstance(marker, dict) or marker.get("type") != "INSULIN":
+                continue
+            values = self._marker_values(marker)
+            if values.get("activationType") != "RECOMMENDED":
+                continue
+            timestamp = marker.get("timestamp")
+            if timestamp in meals and "deliveredFastAmount" in values:
+                claimed.add(timestamp)
+        return claimed
+
+    def _treatment_identifier(self, kind, timestamp, amount):
+        return f"carelink:{kind}:{timestamp}:{amount}"
+
+    def _future_treatment(self, entry, cutoff_ms):
+        timestamp = entry.get("timestamp")
+        if not isinstance(timestamp, (int, float)):
+            return False
+        if cutoff_ms is None:
+            return True
+        return int(timestamp) > int(cutoff_ms)
+
+    def __getAdditionalTreatments(self, raw, tz):
+        """Build Nightscout treatments that the original meal/auto paths skip.
+
+        Recommended boluses that already match a meal stay on the existing
+        Meal upload. Auto-corrections stay on the existing Correction Bolus
+        upload. Everything else here is a completed treatment with a positive
+        amount: manual boluses, recommended boluses without a meal, combo
+        boluses, unpaired carb entries, and successful calibrations.
+        """
+        result = []
+        if not isinstance(raw, list):
+            return result
+
+        meals = self._meal_carbs_by_timestamp(raw)
+        claimed_meals = set(self._existing_meal_timestamps(raw))
+
+        for marker in raw:
+            if not isinstance(marker, dict) or marker.get("type") != "INSULIN":
+                continue
+            values = self._marker_values(marker)
+            activation = values.get("activationType")
+            if activation == "AUTOCORRECTION":
+                continue
+            if not self._marker_completed(values):
+                continue
+            insulin = self._delivered_insulin(values)
+            if insulin is None:
+                continue
+            timestamp = marker.get("timestamp")
+            if not timestamp:
+                continue
+            if activation == "RECOMMENDED" and timestamp in claimed_meals:
+                continue
+
+            date, date_string = self.__getDataStringFromIso(timestamp, tz)
+            carbs = meals.get(timestamp)
+            if carbs is not None and timestamp not in claimed_meals:
+                entry = dict(
+                    timestamp=date,
+                    enteredBy=NS_USER_AGENT,
+                    created_at=date_string,
+                    eventType="Meal",
+                    glucoseType="sensor",
+                    carbs=carbs,
+                    insulin=insulin,
+                    identifier=self._treatment_identifier("meal", timestamp, insulin),
+                )
+                claimed_meals.add(timestamp)
+            elif self._is_combo_bolus(values):
+                entry = dict(
+                    device=NS_USER_AGENT,
+                    timestamp=date,
+                    enteredBy=NS_USER_AGENT,
+                    created_at=date_string,
+                    eventType="Combo Bolus",
+                    insulin=insulin,
+                    identifier=self._treatment_identifier("combo", timestamp, insulin),
+                )
+                duration = self._bolus_duration_minutes(values)
+                if duration is not None:
+                    entry["duration"] = duration
+            else:
+                entry = dict(
+                    device=NS_USER_AGENT,
+                    timestamp=date,
+                    enteredBy=NS_USER_AGENT,
+                    created_at=date_string,
+                    eventType="Correction Bolus",
+                    insulin=insulin,
+                    identifier=self._treatment_identifier("bolus", timestamp, insulin),
+                )
+            result.append(entry)
+
+        for marker in raw:
+            if not isinstance(marker, dict) or marker.get("type") != "MEAL":
+                continue
+            timestamp = marker.get("timestamp")
+            carbs = meals.get(timestamp)
+            if not timestamp or carbs is None or timestamp in claimed_meals:
+                continue
+            date, date_string = self.__getDataStringFromIso(timestamp, tz)
+            result.append(dict(
+                timestamp=date,
+                enteredBy=NS_USER_AGENT,
+                created_at=date_string,
+                eventType="Carb Correction",
+                carbs=carbs,
+                identifier=self._treatment_identifier("carb", timestamp, carbs),
+            ))
+            claimed_meals.add(timestamp)
+
+        for marker in raw:
+            if not isinstance(marker, dict) or marker.get("type") != "CALIBRATION":
+                continue
+            values = self._marker_values(marker)
+            success = values.get("calibrationSuccess", marker.get("calibrationSuccess"))
+            if success is False or (
+                isinstance(success, str) and success.strip().lower() == "false"
+            ):
+                continue
+            glucose = self._positive_amount(
+                values.get("value", values.get("amount", marker.get("value")))
+            )
+            timestamp = marker.get("timestamp") or marker.get("dateTime")
+            if glucose is None or not timestamp:
+                continue
+            date, date_string = self.__getDataStringFromIso(timestamp, tz)
+            result.append(dict(
+                timestamp=date,
+                enteredBy=NS_USER_AGENT,
+                created_at=date_string,
+                eventType="BG Check",
+                glucose=glucose,
+                glucoseType="Finger",
+                identifier=self._treatment_identifier("bg", timestamp, glucose),
+            ))
+        return result
+
+    def _load_future_cutoff(self):
+        if self._future_cutoff_ms is not None or not self._future_cutoff_path:
+            return
+        try:
+            with open(self._future_cutoff_path, encoding="utf-8") as handle:
+                payload = json.loads(handle.read())
+            cutoff = payload.get("cutoff_ms")
+            if isinstance(cutoff, (int, float)):
+                self._future_cutoff_ms = int(cutoff)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            printdbg(f"future treatment cutoff could not be read: {error}")
+
+    def _save_future_cutoff(self):
+        if not self._future_cutoff_path or self._future_cutoff_ms is None:
+            return
+        directory = os.path.dirname(self._future_cutoff_path)
+        tmp_path = self._future_cutoff_path + ".tmp"
+        try:
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump({"cutoff_ms": self._future_cutoff_ms}, handle)
+            os.replace(tmp_path, self._future_cutoff_path)
+        except OSError as error:
+            printdbg(f"future treatment cutoff could not be saved: {error}")
+
+    def _ensure_future_cutoff(self):
+        """Remember the first upload time so older unsupported treatments stay out."""
+        self._load_future_cutoff()
+        if self._future_cutoff_ms is None:
+            self._future_cutoff_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            self._save_future_cutoff()
+        return self._future_cutoff_ms
 
     def __ns_trend(self, present, past):
         # A zero SG is not a usable previous or current reading. Direction
@@ -877,6 +1164,10 @@ class NightscoutUploader:
             response = await self.__setAutoBolus(recent_data["markers"], tz)
             if response:
                 printdbg("sending auto bolus was ok")
+            # Manual boluses and other treatments the meal/auto paths skip
+            response = await self.__setAdditionalTreatments(recent_data["markers"], tz)
+            if response:
+                printdbg("sending additional treatments was ok")
         else:
             printdbg("No markers data found")
         notification_history = recent_data.get("notificationHistory") if isinstance(recent_data, dict) else None
@@ -907,6 +1198,7 @@ class NightscoutUploader:
         if not isinstance(recent_data, dict) or len(recent_data) == 0:
             printdbg("skipping empty CareLink payload")
             return
+        self._ensure_future_cutoff()
         await self.__slice_recent_data_for_transmission(recent_data, timezone)
 
     async def __test_server_connection(self):
